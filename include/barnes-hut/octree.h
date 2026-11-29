@@ -1,7 +1,6 @@
 #ifndef BARNES_HUT_OCTREE_H
 #define BARNES_HUT_OCTREE_H
 
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 

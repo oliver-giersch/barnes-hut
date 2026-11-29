@@ -1,7 +1,6 @@
 #include "barnes-hut/physics.h"
 
 #include <math.h>
-#include <stdatomic.h>
 #include <string.h>
 #include <tgmath.h>
 
@@ -15,14 +14,9 @@
 static constexpr scalar_t EPSILON = 1e-6;
 static const struct vec3 zero_vec = { 0.0, 0.0, 0.0 };
 
-/* Octant */
-
-#define octant_flags(octant) ((atomic enum octant_flags_t *)&(octant)->flags)
-#define octant_flags_uint32(octant) ((atomic_uint32_t *)&(octant)->flags)
+/* Octant insertion */
 
 struct octant_insertion;
-
-/* Octant insertion */
 
 static void octant_init(struct octant *octant, const struct point_mass *center,
 	struct vec3 corner);
@@ -113,9 +107,8 @@ particle_randomize(struct particle *particle, scalar_t radius, mass_t mass,
 	const scalar_t y_max = sqrt(fmax(0.0, r2 - x * x));
 	const scalar_t y = (2.0 * rng_next_scalar(rng) * y_max) - y_max;
 	const scalar_t z_max = sqrt(fmax(0.0, r2 - x * x - y * y));
-	const scalar_t z = (!flat)
-		? 2.0 * rng_next_scalar(rng) * z_max - z_max
-		: 0.0;
+	const scalar_t z = (!flat) ? 2.0 * rng_next_scalar(rng) * z_max - z_max
+							   : 0.0;
 
 	*particle = (struct particle){
 		.pm = {
@@ -330,7 +323,7 @@ octant_insert_child_threadsafe(struct octant *octant,
 	const atomic octant_id_t *ptr = octant_child_threadsafe(octant,
 		insertion.child_idx);
 
-	octant_id_t id = atomic_load_explicit(ptr, memory_order_acquire);
+	octant_id_t id = atomic_load(ptr, acquire);
 	struct octant *child = octant_arena_resolve(&octant_arena, id);
 	if (child == nullptr) {
 		id = octant_insert_leaf_threadsafe(octant, pm, &insertion, cache);
@@ -357,8 +350,8 @@ octant_insert_leaf_threadsafe(struct octant *octant,
 	atomic octant_id_t *ptr = octant_child_threadsafe(octant,
 		insertion->child_idx);
 	octant_id_t expected = octant_invalid_id;
-	const bool success = atomic_compare_exchange_strong_explicit(ptr, &expected,
-		id, memory_order_release, memory_order_acquire);
+	const bool success = atomic_cmpxchg_strong(ptr, &expected, id, release,
+		acquire);
 
 	if (likely(success))
 		return octant_invalid_id;
@@ -376,15 +369,14 @@ octant_insert_leaf_threadsafe(struct octant *octant,
 static inline bool
 octant_try_convert_leaf_threadsafe(struct octant *octant)
 {
-	atomic enum octant_flags_t *flags = octant_flags(octant);
-	enum octant_flags_t old = atomic_load_explicit(flags, memory_order_relaxed);
+	enum octant_flags_t old = atomic_load(&octant->flags, memory_order_relaxed);
 
 	while (true) {
 		if ((old & OCTANT_IS_NODE) != 0)
 			return false;
 
 		if (old == OCTANT_IS_BUSY) {
-			futex_wait((atomic_uint32_t *)flags, OCTANT_IS_BUSY);
+			futex_wait((uint32_t *)flags, OCTANT_IS_BUSY);
 			old = atomic_load_explicit(flags, memory_order_relaxed);
 			continue;
 		}
@@ -456,8 +448,8 @@ octant_is_leaf_threadsafe(const struct octant *octant)
 	}
 }
 
-static inline atomic octant_id_t
-*octant_child_threadsafe(struct octant *octant, uint8_t idx)
+static inline atomic octant_id_t *
+octant_child_threadsafe(struct octant *octant, uint8_t idx)
 {
 	return (atomic octant_id_t *)&(octant)->children[(idx)];
 }
@@ -546,11 +538,11 @@ octant_arena_init(struct octant_arena *arena,
 	const size_t octants_per_node = octant_count / numa_node_count;
 	for (unsigned i = 0; i < numa_node_count; i++) {
 #ifdef OPTION_LARGE_SIMULATION
-	const octant_id_t start = memory + (octants_per_node * i);
+		const octant_id_t start = memory + (octants_per_node * i);
 #else
 		const octant_id_t start = octants_per_node * i;
 #endif /* OPTION_LARGE_SIMULATION */
-		arena->nodes[i] = (struct octant_arena_node){
+		arena->nodes[i] = (struct octant_arena_node) {
 			.start = start,
 			.end = start + octants_per_node,
 			.len = octants_per_node,

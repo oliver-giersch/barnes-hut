@@ -3,6 +3,8 @@
 #include <GL/glew.h>
 #include <SDL3/SDL.h>
 
+#include "barnes-hut/def.h"
+#include "barnes-hut/physics.h"
 #include "barnes-hut/types.h"
 
 typedef long gl_error_t;
@@ -12,7 +14,7 @@ static constexpr int height = 960;
 
 // FIXME: skip suffix and pass sizeof explicitly?
 static constexpr char fragment_shader[] = {
-#embed "shader/fragment.glsl" suffix(,0) if_empty(0)
+#embed "shader/fragment.glsl" suffix(, 0) if_empty(0)
 };
 
 static constexpr char vertex_shader[] = {
@@ -28,7 +30,11 @@ static struct gl_state {
 } gl_state;
 
 static error_t render_init_state(void);
-static error_t render_compile_shader(const char name[]);
+static gl_error_t render_gl_state_init(void);
+static void render_gl_state_destroy(void);
+static gl_error_t render_link_program(void);
+static gl_error_t render_compile_shader(GLenum shader_type, GLint len,
+	const char source[len]);
 static void render_event_loop(SDL_Window *window,
 	const struct particle particles[static particle_count]);
 
@@ -43,8 +49,8 @@ render_init_state(void)
 	if (!SDL_Init(SDL_INIT_VIDEO))
 		return -1;
 
-	SDL_Window *window
-		= SDL_CreateWindow("barnes-hut", width, height, SDL_WINDOW_OPENGL);
+	SDL_Window *window = SDL_CreateWindow("barnes-hut", width, height,
+		SDL_WINDOW_OPENGL);
 	if (window == nullptr)
 		return -1;
 
@@ -92,7 +98,7 @@ render_gl_state_init(void)
 	glGenBuffers(1, &particle_vbo);
 
 	GLuint axes_vao, axes_vbo;
-	glBindVertexArray(&axes_vao);
+	glGenVertexArrays(1, &axes_vao);
 	glBindVertexArray(axes_vao);
 	glGenBuffers(1, &axes_vbo);
 
@@ -116,10 +122,10 @@ render_gl_state_init(void)
 static void
 render_gl_state_destroy(void)
 {
-	glDeleteBuffers(gl_state.axes_vbo);
-	glDeleteVertexArrays(gl_state.axes_vao);
-	glDeleteBuffers(gl_state.particle_vbo);
-	glDeleteVertexArrays(gl_state.particle_vao);
+	glDeleteBuffers(1, &gl_state.axes_vbo);
+	glDeleteVertexArrays(1, &gl_state.axes_vao);
+	glDeleteBuffers(1, &gl_state.particle_vbo);
+	glDeleteVertexArrays(1, &gl_state.particle_vao);
 	glDeleteProgram(gl_state.program);
 }
 
@@ -128,12 +134,14 @@ render_link_program(void)
 {
 	gl_error_t error;
 
-	error = render_compile_shader(GL_FRAGMENT_SHADER, fragment_shader);
+	error = render_compile_shader(GL_FRAGMENT_SHADER, sizeof(fragment_shader),
+		fragment_shader);
 	if (unlikely(error < 0))
 		return error;
 	const GLuint fragment_shader = (GLuint)error;
 
-	error = render_compile_shader(GL_VERTEX_SHADER, vertex_shader);
+	error = render_compile_shader(GL_VERTEX_SHADER, sizeof(vertex_shader),
+		vertex_shader);
 	if (unlikely(error < 0))
 		return error;
 	const GLuint vertex_shader = (GLuint)error;
@@ -154,13 +162,13 @@ render_link_program(void)
 }
 
 static gl_error_t
-render_compile_shader(GLenum shader_type, const char source[])
+render_compile_shader(GLenum shader_type, GLint len, const char source[len])
 {
 	GLuint shader = glCreateShader(shader_type);
 	if (shader == 0)
 		return -1;
 
-	glShaderSource(shader, 1, source, nullptr); // fixme: errno?
+	glShaderSource(shader, 1, &source, &len); // fixme: errno?
 	glCompileShader(shader);
 
 	GLint ok = 0;
@@ -181,7 +189,7 @@ render_event_loop(SDL_Window *window,
 	while (true) {
 		if (unlikely(!SDL_WaitEvent(&event)))
 			return; // error
-		else if (unlikely(event.type == SDL_EVENT_QUIT)
+		else if (unlikely(event.type == SDL_EVENT_QUIT))
 			return;
 		else if (event.type != SDL_EVENT_USER)
 			continue;

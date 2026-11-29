@@ -40,7 +40,7 @@ struct thread_pool_worker {
 	} attr_cache_line_aligned;
 
 	struct {
-		atomic_uint32_t state;
+		uint32_t state;
 	} attr_cache_line_aligned;
 
 	struct {
@@ -65,7 +65,7 @@ struct thread_pool {
 
 	struct {
 		struct thread_pool_worker main_worker;
-		atomic_uint32_t running_count;
+		uint32_t running_count;
 	} attr_cache_line_aligned;
 
 	struct thread_pool_task_node {

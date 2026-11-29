@@ -1,13 +1,14 @@
 #include "barnes-hut/thread.h"
 
 #include <math.h>
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <threads.h>
 
+#include "barnes-hut/def.h"
 #include "barnes-hut/octree.h"
 #include "barnes-hut/options.h"
 #include "barnes-hut/physics.h"
@@ -36,6 +37,11 @@ static bool thread_pool_next_subtree(struct thread_pool *pool,
 static error_t thread_pool_worker_main(void *arg);
 static void thread_pool_worker_build(struct thread_pool_worker *worker,
 	struct particle particles[], struct octant *root, scalar_t len);
+static void thread_pool_worker_recenter(struct thread_pool_worker *worker,
+	struct octant *root);
+static void thread_pool_worker_simulate(struct thread_pool_worker *worker,
+	size_t len, struct particle particles[static len], struct octant *root);
+static void thread_pool_worker_exit(struct thread_pool_worker *worker);
 
 /* Notify */
 
@@ -82,8 +88,8 @@ thread_pool_init(struct particle particles[static particle_count],
 	error_t error;
 
 	/* Calculate the (dynamic) thread pool memory size. */
-	size_t thread_pool_size = sizeof(struct thread_pool)
-		+ (threads * sizeof(struct thread_pool_worker *));
+	size_t thread_pool_size = sizeof(struct thread_pool) +
+		(threads * sizeof(struct thread_pool_worker *));
 
 	thread_pool_size = (thread_pool_size <= thread_pool_alignment)
 		? thread_pool_alignment
@@ -108,22 +114,24 @@ thread_pool_init(struct particle particles[static particle_count],
 
 	/* Initialize the NUMA task distribution nodes. */
 	const size_t particles_per_node = particle_count / numa_node_count;
-	const size_t remainder = particle_count - (particles_per_node * numa_node_count);
-	pool->task_nodes[0] = (struct thread_pool_task_node){
+	const size_t remainder = particle_count -
+		(particles_per_node * numa_node_count);
+	pool->task_nodes[0] = (struct thread_pool_task_node) {
 		.work_idx = 0,
 		.start = 0,
-		end = particles_per_node + remainder,
+		.end = particles_per_node + remainder,
 	};
 
-	for (unsigned i = 1; i < numa_node_count; i++)
+	for (unsigned i = 1; i < numa_node_count; i++) {
 		const size_t start = pool->task_nodes[i - 1].end;
-		pool->task_nodes[i] = (struct thread_pool_task_node){
+		pool->task_nodes[i] = (struct thread_pool_task_node) {
 			.work_idx = 0,
-			.start = end,
-			.end = end + particles_per_node,
+			.start = start,
+			.end = start + particles_per_node,
 		};
 	}
 
+	memset(&pool->workers, 0, sizeof(struct thread_pool_worker *) * threads);
 	pool->workers[0] = &pool->main_worker;
 
 	/* Create all worker threads. */
@@ -143,11 +151,12 @@ thread_pool_init(struct particle particles[static particle_count],
 
 error_destroy_threads:
 	for (unsigned i = 1; i < error_thread; i++) {
-		while (pool->workers[i] == nullptr)
+		while (atomic_load(&pool->workers[i], acquire) == nullptr)
 			cpu_relax();
-
-
+		thread_pool_worker_exit(pool->workers[i]);
+		thrd_join(pool->workers[i]->thread, &error);
 	}
+
 error_destroy_pool:
 	free_aligned_sized(pool, thread_pool_alignment, thread_pool_size);
 	return nullptr;
@@ -156,6 +165,14 @@ error_destroy_pool:
 extern void
 thread_pool_destroy(struct thread_pool *pool)
 {
+	error_t error;
+
+	for (unsigned i = 1; i < pool->worker_count; i++) {
+		thread_pool_worker_exit(pool->workers[i]);
+		thrd_join(pool->workers[i]->thread, &error);
+	}
+
+	// free worker pool memoy
 	/*
 	 * TODO:
 	 * - join all worker threads
@@ -175,7 +192,7 @@ thread_pool_build(struct thread_pool *pool,
 	for (unsigned i = 0; i < pool->worker_count; i++)
 		pool->workers[i]->len = len;
 
-	pool->work_idx = 1; // FIXME: atomic store?
+	pool->task_nodes[0].work_idx = 1; // FIXME: atomic store?
 	thread_pool_run(pool, THREAD_BUILD);
 
 	for (unsigned i = 0; i < pool->worker_count; i++)
@@ -203,22 +220,22 @@ thread_pool_wait_done(struct thread_pool *pool)
 	int running_count;
 
 	while (true) {
-		running_count = atomic_load_explicit(&pool->running_count.state,
-			memory_order_relaxed);
+		running_count = atomic_load_explicit(&pool->running_count,
+			memory_order_acquire);
 		if (running_count == 0)
 			return;
 
-		thread_notify_wait(&pool->running_count, running_count);
+		futex_wait(&pool->running_count, running_count);
 	}
 }
 
 static void
 thread_pool_notify_done(struct thread_pool *pool)
 {
-	const int running_count
-		= atomic_fetch_sub_explicit(&pool->running_count.state, 1,
-			  memory_order_release)
-		- 1;
+	const int running_count = atomic_fetch_sub_explicit(
+								  &pool->running_count.state, 1,
+								  memory_order_release) -
+		1;
 	assert(running_count >= 0, "...");
 	if (running_count == 0)
 		thread_notify_wake_one(&pool->running_count);
@@ -249,8 +266,8 @@ thread_pool_next_batch(struct thread_pool *pool, struct particle particles[],
 static bool
 thread_pool_next_subtree(struct thread_pool *pool, uint8_t *sub_tree)
 {
-	const size_t next
-		= atomic_fetch_add_explicit(&pool->work_idx, 1, memory_order_relaxed);
+	const size_t next = atomic_fetch_add_explicit(&pool->work_idx, 1,
+		memory_order_relaxed);
 	if (next >= octant_children * octant_children)
 		return false;
 
@@ -275,10 +292,12 @@ thread_pool_worker_main(void *arg)
 		goto out;
 
 	worker.pool = pool;
-	worker.state.state = THREAD_IDLE;
+	worker.state = THREAD_IDLE;
 	worker.is_ready = false;
 
 	/* Register the initialized worker with the pool. */
+	struct thread_pool_worker *atomic *ptr = &pool->workers[idx];
+	atomic_store(&pool->workers[idx], &worker, memory_order_release);
 	pool->workers[idx] = &worker;
 	thread_pool_notify_done(pool);
 
@@ -287,8 +306,8 @@ thread_pool_worker_main(void *arg)
 
 	// then loop forever, waiting for tasks
 	while (true) {
-		const int state
-			= atomic_load_explicit(&worker.state.state, memory_order_acquire);
+		const int state = atomic_load_explicit(&worker.state.state,
+			memory_order_acquire);
 		if (state == THREAD_IDLE) {
 			thread_notify_wait(&worker.state, THREAD_IDLE);
 			continue;
@@ -323,8 +342,8 @@ thread_pool_worker_randomize(struct thread_pool_worker *worker, size_t len,
 
 	rng_seed(&rng, options->seed + worker->id);
 	for (size_t i = 0; i < len; i++)
-		particle_randomize(&particles[i], radius, options->mass,
-			options->flat, &rng);
+		particle_randomize(&particles[i], radius, options->mass, options->flat,
+			&rng);
 }
 
 static void
@@ -355,8 +374,8 @@ thread_pool_worker_recenter(struct thread_pool_worker *worker,
 }
 
 static void
-thread_pool_worker_simulate(struct thread_pool_worker *worker,
-	struct particle particles[], struct octant *root)
+thread_pool_worker_simulate(struct thread_pool_worker *worker, size_t len,
+	struct particle particles[static len], struct octant *root)
 {
 	struct progress_bar progress = progress_bar_init();
 
@@ -369,7 +388,7 @@ thread_pool_worker_simulate(struct thread_pool_worker *worker,
 static void
 thread_pool_worker_exit(struct thread_pool_worker *worker)
 {
-	atomic_store_explicit(&worker->state, THREAD_EXIT);
+	atomic_store_explicit(&worker->state, THREAD_EXIT, memory_order_release);
 	futex_wake(&worker->state, 1);
 }
 
@@ -427,8 +446,8 @@ thread_pool_step_size(size_t total_size, size_t worker_count)
 	static constexpr size_t min_count = 4096;
 	static constexpr size_t tasks_per_worker = 128;
 
-	const size_t count_per_worker = total_size
-		/ (worker_count * tasks_per_worker);
+	const size_t count_per_worker = total_size /
+		(worker_count * tasks_per_worker);
 
 	if (count_per_worker < min_count)
 		return (min_count);
@@ -476,8 +495,9 @@ static struct progress_bar
 progress_bar_init(void)
 {
 #ifdef OPTION_PRINT_PROGRESS
-	const size_t steps
-		= (particle_count / 10'000 == 0) ? 1 : particle_count / 10'000;
+	const size_t steps = (particle_count / 10'000 == 0)
+		? 1
+		: particle_count / 10'000;
 	return (struct progress_bar) {
 		.step = step,
 		.local_progress = 0,

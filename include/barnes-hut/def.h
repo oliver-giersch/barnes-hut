@@ -7,7 +7,18 @@
 
 /* Attribute and built-in wrappers. */
 
-#define atomic _Atomic
+#define atomic
+
+#define atomic_load(ptr, order) __atomic_load_n((ptr), (order))
+#define atomic_store(ptr, val, order) __atomic_store_n((ptr), (val), (order))
+#define atomic_cmpxchg_strong(ptr, exp, val, success, failure)                 \
+	__atomic_compare_exchange_n((ptr), (exp), (val), false, (success),         \
+		(failure))
+
+#define relaxed __ATOMIC_RELAXED
+#define acquire __ATOMIC_ACQUIRE
+#define release __ATOMIC_RELEASE
+
 #define likely(cond) __builtin_expect(!!(cond), 1)
 #define unlikely(cond) __builtin_expect(!!(cond), 0)
 #define attr_aligned(align) __attribute__((aligned((align))))
@@ -20,33 +31,33 @@
 /* Build options */
 
 #ifdef OPTION_DOUBLE_PRECISION
-	static constexpr bool double_precision = true;
+static constexpr bool double_precision = true;
 #else
-	static constexpr bool double_precision = false;
+static constexpr bool double_precision = false;
 #endif /* OPTION_DOUBLE_PRECISION */
 
 #ifdef OPTION_LARGE_SIMULATION
-	static constexpr bool large_simulation = true;
+static constexpr bool large_simulation = true;
 #else
-	static constexpr bool large_simulation = false;
+static constexpr bool large_simulation = false;
 #endif /* OPTION_LARGE_SIMULATION */
 
 #ifdef OPTION_NUMA_AWARE
-	static constexpr bool numa_aware = true;
+static constexpr bool numa_aware = true;
 #else
-	static constexpr bool numa_aware = false;
+static constexpr bool numa_aware = false;
 #endif /* OPTION_NUMA_AWARE */
 
 #ifdef OPTION_PRINT_PROGRESS
-	static constexpr bool print_progress = true;
+static constexpr bool print_progress = true;
 #else
-	static constexpr bool print_progress = false;
+static constexpr bool print_progress = false;
 #endif /* OPTION_PRINT_PROGRESS */
 
 #ifdef OPTION_RENDER
-	static constexpr bool render = true;
+static constexpr bool render = true;
 #else
-	static constexpr bool render = false;
+static constexpr bool render = false;
 #endif /* OPTION_RENDER */
 
 enum {
