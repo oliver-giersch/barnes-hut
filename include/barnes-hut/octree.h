@@ -44,10 +44,10 @@ struct octant {
 
 extern struct octant *octant_tree_init(
 	const struct particle particles[static particle_count], scalar_t radius);
-extern void octant_insert(struct octant *octant, const struct point_mass *pm,
+extern void octant_insert(struct octant *octant, const struct vec3 *pos,
 	scalar_t len);
 extern void octant_insert_threadsafe(struct octant *octant,
-	const struct point_mass *pm, scalar_t len, struct octant_cache *cache);
+	const struct vec3 *pos, scalar_t len, struct octant_cache *cache);
 /*
  * Re-centers this octant alongside all of its children and returns its
  * accumlated mass-moment.
@@ -55,7 +55,7 @@ extern void octant_insert_threadsafe(struct octant *octant,
 extern struct vec3 octant_recenter(struct octant *octant);
 extern void octant_recenter_subtree(struct octant *octant, uint8_t sub_tree);
 extern void octant_update_accel(const struct octant *octant,
-	const struct point_mass *pm, scalar_t len, scalar_t theta_threshold,
+	const struct vec3 *pos, scalar_t len, scalar_t theta_threshold,
 	struct vec3 *accel);
 
 /* ... */

@@ -4,6 +4,7 @@
 #include "barnes-hut/types.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* A 3D-space vector. */
 struct vec3 {
@@ -21,13 +22,14 @@ extern size_t particle_count;
 
 /* A point mass moving in 3D-space with an associated velocity. */
 struct particle {
-	struct point_mass pm;
+	struct vec3 pos;
 	struct vec3 v;
 };
 
-extern void particle_init(struct particle *particle, scalar_t x, scalar_t y,
-	scalar_t z, mass_t mass);
 extern void particle_randomize(struct particle *particle, scalar_t radius,
-	mass_t mass, bool flat, struct rng_state *rng);
+	bool flat, struct rng_state *rng);
+extern uint64_t particle_morton_number(const struct particle *particle,
+	scalar_t radius);
 
 #endif /* BARNES_HUT_PHYSICS_H */
+

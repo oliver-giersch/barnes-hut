@@ -22,12 +22,6 @@ enum thread_state : int {
 
 struct thread_pool;
 
-struct thread_notify {
-	atomic int state;
-	cnd_t cnd;
-	mtx_t mtx;
-};
-
 // fixme: need one wake/wait counter for the pool
 // fixme: need N wake/wait state for each worker
 
@@ -69,7 +63,7 @@ struct thread_pool {
 	} attr_cache_line_aligned;
 
 	struct thread_pool_task_node {
-		atomic size_t work_idx;
+		size_t work_idx;
 		size_t start, end;
 	} attr_cache_line_aligned task_nodes[numa_max_nodes];
 
