@@ -22,9 +22,6 @@ enum thread_state : int {
 
 struct thread_pool;
 
-// fixme: need one wake/wait counter for the pool
-// fixme: need N wake/wait state for each worker
-
 struct thread_pool_worker {
 	struct {
 		struct thread_pool *pool;

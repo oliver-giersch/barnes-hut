@@ -43,13 +43,6 @@ static void thread_pool_worker_simulate(struct thread_pool_worker *worker,
 	size_t len, struct particle particles[static len], struct octant *root);
 static void thread_pool_worker_exit(struct thread_pool_worker *worker);
 
-/* Notify */
-
-static error_t thread_notify_init(struct thread_notify *notify);
-static void thread_notify_wait(struct thread_notify *notify, int expected);
-static void thread_notify_wake_one(struct thread_notify *notify);
-static void thread_notify_wake_all(struct thread_notify *notify);
-
 /* Utility */
 
 struct thread_ctx {
@@ -152,7 +145,7 @@ thread_pool_init(struct particle particles[static particle_count],
 error_destroy_threads:
 	for (unsigned i = 1; i < error_thread; i++) {
 		while (atomic_load(&pool->workers[i], acquire) == nullptr)
-			cpu_relax();
+			cpu_relax(); // FIXME: alternatively, a bounded sleep followed by an abort would be OK as well
 		thread_pool_worker_exit(pool->workers[i]);
 		thrd_join(pool->workers[i]->thread, &error);
 	}
@@ -220,8 +213,7 @@ thread_pool_wait_done(struct thread_pool *pool)
 	int running_count;
 
 	while (true) {
-		running_count = atomic_load_explicit(&pool->running_count,
-			memory_order_acquire);
+		running_count = atomic_load(&pool->running_count, memory_order_acquire);
 		if (running_count == 0)
 			return;
 
@@ -232,12 +224,10 @@ thread_pool_wait_done(struct thread_pool *pool)
 static void
 thread_pool_notify_done(struct thread_pool *pool)
 {
-	const int running_count = atomic_fetch_sub_explicit(
-								  &pool->running_count.state, 1,
-								  memory_order_release) -
-		1;
-	assert(running_count >= 0, "...");
-	if (running_count == 0)
+	const int running_count = atomic_fetch_sub(&pool->running_count, 1,
+		memory_order_release);
+	assert(running_count >= 1, "...");
+	if (running_count - 1 == 0)
 		thread_notify_wake_one(&pool->running_count);
 }
 
@@ -252,8 +242,9 @@ thread_pool_next_batch(struct thread_pool *pool, struct particle particles[],
 	if (start > particle_count)
 		return false;
 
-	const size_t end = (start + task_size < particle_count) ? start + task_size
-															: particle_count;
+	const size_t end = (start + task_size < particle_count)
+		? start + task_size
+		: particle_count;
 
 	*batch = (struct batch) {
 		.start = particles + start,
@@ -266,7 +257,7 @@ thread_pool_next_batch(struct thread_pool *pool, struct particle particles[],
 static bool
 thread_pool_next_subtree(struct thread_pool *pool, uint8_t *sub_tree)
 {
-	const size_t next = atomic_fetch_add_explicit(&pool->work_idx, 1,
+	const size_t next = atomic_fetch_add(&pool->work_idx, 1,
 		memory_order_relaxed);
 	if (next >= octant_children * octant_children)
 		return false;
@@ -298,7 +289,7 @@ thread_pool_worker_main(void *arg)
 	/* Register the initialized worker with the pool. */
 	struct thread_pool_worker *atomic *ptr = &pool->workers[idx];
 	atomic_store(&pool->workers[idx], &worker, memory_order_release);
-	pool->workers[idx] = &worker;
+
 	thread_pool_notify_done(pool);
 
 	// atomic release-store
@@ -316,7 +307,8 @@ thread_pool_worker_main(void *arg)
 
 		assert(worker.is_ready, "");
 		if (state == THREAD_RANDOMIZE)
-			;
+			thread_pool_worker_randomize(&worker, worker.particle_count,
+				worker.particles, worker.radius);
 		else if (state == THREAD_SORT)
 			;
 		else if (state == THREAD_BUILD)
