@@ -3,9 +3,9 @@
 
 /* The type representing a coordinate in space. */
 #ifdef OPTION_DOUBLE_PRECISION
-typedef float scalar_t;
-#else
 typedef double scalar_t;
+#else
+typedef float scalar_t;
 #endif /* OPTION_DOUBLE_PRECISION */
 
 /* The type describing a particle's mass. */
@@ -15,8 +15,8 @@ typedef double mass_t;
 typedef int error_t;
 
 enum : error_t {
-    ERROR_SUCCESS		= 0,
-    ERROR_EXIT_EARLY	= 1,
+	ERROR_SUCCESS = 0,
+	ERROR_EXIT_EARLY = 1,
 };
 
 struct octant;

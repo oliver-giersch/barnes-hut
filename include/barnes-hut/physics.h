@@ -30,6 +30,7 @@ extern void particle_randomize(struct particle *particle, scalar_t radius,
 	bool flat, struct rng_state *rng);
 extern uint64_t particle_morton_number(const struct particle *particle,
 	scalar_t radius);
+extern scalar_t particle_update(struct particle *particle,
+	const struct octant *root, scalar_t len, scalar_t theta_threshold);
 
 #endif /* BARNES_HUT_PHYSICS_H */
-

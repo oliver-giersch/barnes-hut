@@ -9,13 +9,15 @@
 
 #define atomic_load(ptr, order) __atomic_load_n((ptr), (order))
 #define atomic_store(ptr, val, order) __atomic_store_n((ptr), (val), (order))
-#define atomic_fetch_add(ptr, val, order) __atomic_fetch_add_n((ptr), (val), (order))
+#define atomic_fetch_add(ptr, val, order)                                      \
+	__atomic_fetch_add((ptr), (val), (order))
+#define atomic_fetch_sub(ptr, val, order)                                      \
+	__atomic_fetch_sub((ptr), (val), (order))
 #define atomic_cmpxchg_strong(ptr, exp, val, success, failure)                 \
 	__atomic_compare_exchange_n((ptr), (exp), (val), false, (success),         \
 		(failure))
-#define atomic_cmpxchg_weak(ptr, exp, val, success, failure)                  \
-	__atomic_compare_exchange_n((ptr), (exp), (val), true, (success),         \
-		(failure))
+#define atomic_cmpxchg_weak(ptr, exp, val, success, failure)                   \
+	__atomic_compare_exchange_n((ptr), (exp), (val), true, (success), (failure))
 
 #define relaxed __ATOMIC_RELAXED
 #define acquire __ATOMIC_ACQUIRE

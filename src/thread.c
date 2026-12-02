@@ -9,6 +9,7 @@
 #include <threads.h>
 
 #include "barnes-hut/def.h"
+#include "barnes-hut/numa.h"
 #include "barnes-hut/octree.h"
 #include "barnes-hut/options.h"
 #include "barnes-hut/physics.h"
@@ -35,11 +36,13 @@ static bool thread_pool_next_subtree(struct thread_pool *pool,
 /* Worker thread */
 
 static error_t thread_pool_worker_main(void *arg);
+static void thread_pool_worker_randomize(struct thread_pool_worker *worker,
+	size_t len, struct particle particles[static len], scalar_t radius);
 static void thread_pool_worker_build(struct thread_pool_worker *worker,
 	struct particle particles[], struct octant *root, scalar_t len);
 static void thread_pool_worker_recenter(struct thread_pool_worker *worker,
 	struct octant *root);
-static void thread_pool_worker_simulate(struct thread_pool_worker *worker,
+static scalar_t thread_pool_worker_simulate(struct thread_pool_worker *worker,
 	size_t len, struct particle particles[static len], struct octant *root);
 static void thread_pool_worker_exit(struct thread_pool_worker *worker);
 
@@ -145,7 +148,8 @@ thread_pool_init(struct particle particles[static particle_count],
 error_destroy_threads:
 	for (unsigned i = 1; i < error_thread; i++) {
 		while (atomic_load(&pool->workers[i], acquire) == nullptr)
-			cpu_relax(); // FIXME: alternatively, a bounded sleep followed by an abort would be OK as well
+			cpu_relax(); // FIXME: alternatively, a bounded sleep followed by an
+						 // abort would be OK as well
 		thread_pool_worker_exit(pool->workers[i]);
 		thrd_join(pool->workers[i]->thread, &error);
 	}
@@ -193,7 +197,7 @@ thread_pool_build(struct thread_pool *pool,
 			return FP_NAN; // FIXME: return int/error
 
 	// FIXME: (parallel?) update center?
-	pool->work_idx = 0;
+	pool->task_nodes[0].work_idx = 0; // FIXME: atomic store?
 	thread_pool_run(pool, THREAD_RECENTER);
 
 	/* Recenter the uppermost level. */
@@ -213,7 +217,7 @@ thread_pool_wait_done(struct thread_pool *pool)
 	int running_count;
 
 	while (true) {
-		running_count = atomic_load(&pool->running_count, memory_order_acquire);
+		running_count = atomic_load(&pool->running_count, acquire);
 		if (running_count == 0)
 			return;
 
@@ -225,10 +229,10 @@ static void
 thread_pool_notify_done(struct thread_pool *pool)
 {
 	const int running_count = atomic_fetch_sub(&pool->running_count, 1,
-		memory_order_release);
+		release);
 	assert(running_count >= 1, "...");
 	if (running_count - 1 == 0)
-		thread_notify_wake_one(&pool->running_count);
+		futex_wake(&pool->running_count, 1);
 }
 
 static bool
@@ -236,15 +240,14 @@ thread_pool_next_batch(struct thread_pool *pool, struct particle particles[],
 	struct batch *batch)
 {
 	const size_t task_size = pool->step_task_size;
-	const size_t start = atomic_fetch_add_explicit(&pool->work_idx, task_size,
-		memory_order_relaxed);
+	const size_t start = atomic_fetch_add(
+		&pool->task_nodes[numa_node_id].work_idx, task_size, relaxed);
 
 	if (start > particle_count)
 		return false;
 
-	const size_t end = (start + task_size < particle_count)
-		? start + task_size
-		: particle_count;
+	const size_t end = (start + task_size < particle_count) ? start + task_size
+															: particle_count;
 
 	*batch = (struct batch) {
 		.start = particles + start,
@@ -257,8 +260,9 @@ thread_pool_next_batch(struct thread_pool *pool, struct particle particles[],
 static bool
 thread_pool_next_subtree(struct thread_pool *pool, uint8_t *sub_tree)
 {
-	const size_t next = atomic_fetch_add(&pool->work_idx, 1,
-		memory_order_relaxed);
+	struct thread_pool_task_node *node = &pool->task_nodes[numa_node_id];
+	const size_t next = atomic_fetch_add(&node->work_idx, 1, relaxed);
+
 	if (next >= octant_children * octant_children)
 		return false;
 
@@ -278,18 +282,12 @@ thread_pool_worker_main(void *arg)
 
 	struct thread_pool_worker worker;
 
-	error_t error = thread_notify_init(&worker.state);
-	if (error)
-		goto out;
-
 	worker.pool = pool;
 	worker.state = THREAD_IDLE;
 	worker.is_ready = false;
 
 	/* Register the initialized worker with the pool. */
-	struct thread_pool_worker *atomic *ptr = &pool->workers[idx];
-	atomic_store(&pool->workers[idx], &worker, memory_order_release);
-
+	atomic_store(&pool->workers[idx], &worker, release);
 	thread_pool_notify_done(pool);
 
 	// atomic release-store
@@ -297,10 +295,9 @@ thread_pool_worker_main(void *arg)
 
 	// then loop forever, waiting for tasks
 	while (true) {
-		const int state = atomic_load_explicit(&worker.state.state,
-			memory_order_acquire);
+		const int state = atomic_load(&worker.state, acquire);
 		if (state == THREAD_IDLE) {
-			thread_notify_wait(&worker.state, THREAD_IDLE);
+			futex_wait(&worker.state, THREAD_IDLE);
 			continue;
 		} else if (state == THREAD_EXIT)
 			break;
@@ -316,9 +313,11 @@ thread_pool_worker_main(void *arg)
 			thread_pool_worker_build(&worker, worker.particles, worker.root,
 				worker.len);
 		else if (state == THREAD_SIMULATE)
-			;
+			thread_pool_worker_simulate(&worker, worker.particle_count,
+				worker.particles, worker.root);
+
 		else
-			__builtin_unreachable();
+			unreachable();
 	}
 
 out:
@@ -332,10 +331,9 @@ thread_pool_worker_randomize(struct thread_pool_worker *worker, size_t len,
 {
 	struct rng_state rng;
 
-	rng_seed(&rng, options->seed + worker->id);
+	rng_seed(&rng, options->seed + worker->idx);
 	for (size_t i = 0; i < len; i++)
-		particle_randomize(&particles[i], radius, options->mass, options->flat,
-			&rng);
+		particle_randomize(&particles[i], radius, options->flat, &rng);
 }
 
 static void
@@ -348,7 +346,7 @@ thread_pool_worker_build(struct thread_pool_worker *worker,
 	while (thread_pool_next_batch(worker->pool, particles, &batch)) {
 		struct particle *particle;
 		for (particle = batch.start; particle < batch.end; particle++) {
-			octant_insert_threadsafe(root, &particle->pm, len, nullptr);
+			octant_insert_threadsafe(root, &particle->pos, len, nullptr);
 			progress_bar_print(&progress, worker);
 		}
 	}
@@ -365,69 +363,34 @@ thread_pool_worker_recenter(struct thread_pool_worker *worker,
 		octant_recenter_subtree(root, sub_tree);
 }
 
-static void
+static scalar_t
 thread_pool_worker_simulate(struct thread_pool_worker *worker, size_t len,
 	struct particle particles[static len], struct octant *root)
 {
+	const scalar_t theta_threshold = (len / options->theta) *
+		(len / options->theta);
 	struct progress_bar progress = progress_bar_init();
+	scalar_t max_dist_sq = 0.0;
 
 	struct batch batch;
-	while (thread_pool_next_batch(worker->pool, particles, &batch)) { }
+	while (thread_pool_next_batch(worker->pool, particles, &batch)) {
+		for (struct particle *p = batch.start; p < batch.end; p++) {
+			const scalar_t dist_sq = particle_update(p, root, len,
+				theta_threshold);
+			if (dist_sq > max_dist_sq)
+				max_dist_sq = dist_sq;
+		}
+	}
 
 	progress_bar_destroy(&progress);
+	return max_dist_sq;
 }
 
 static void
 thread_pool_worker_exit(struct thread_pool_worker *worker)
 {
-	atomic_store_explicit(&worker->state, THREAD_EXIT, memory_order_release);
+	atomic_store(&worker->state, THREAD_EXIT, release);
 	futex_wake(&worker->state, 1);
-}
-
-/* Notify */
-
-static error_t
-thread_notify_init(struct thread_notify *notify)
-{
-	error_t error;
-
-	if ((error = cnd_init(&notify->cnd)))
-		return error;
-
-	if ((error = mtx_init(&notify->mtx, mtx_plain))) {
-		cnd_destroy(&notify->cnd);
-		return error;
-	}
-
-	return 0;
-}
-
-static void
-thread_notify_wait(struct thread_notify *notify, int expected)
-{
-	if (atomic_load_explicit(&notify->state, memory_order_relaxed) != expected)
-		return;
-
-	mtx_lock(&notify->mtx);
-	if (atomic_load_explicit(&notify->state, memory_order_relaxed) == expected)
-		cnd_wait(&notify->cnd, &notify->mtx);
-	mtx_unlock(&notify->mtx);
-}
-
-static void
-thread_notify_wake_one(struct thread_notify *notify)
-{
-	mtx_lock(&notify->mtx);
-	cnd_signal(&notify->cnd);
-	mtx_unlock(&notify->mtx);
-}
-
-static void
-thread_notify_wake_all(struct thread_notify *notify)
-{
-	mtx_lock(&notify->mtx);
-	cnd_broadcast(&notify->cnd);
-	mtx_unlock(&notify->mtx);
 }
 
 /* Utility */
@@ -444,7 +407,7 @@ thread_pool_step_size(size_t total_size, size_t worker_count)
 	if (count_per_worker < min_count)
 		return (min_count);
 	else
-		count_per_worker;
+		return count_per_worker;
 }
 
 static inline void *
