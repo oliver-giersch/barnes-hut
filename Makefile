@@ -24,4 +24,7 @@ obj:
 
 -include $(DEP)
 
+clean:
+	rm -r barnes-hut obj 2> /dev/null || true
+
 .PHONY: all clean
