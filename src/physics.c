@@ -1,5 +1,6 @@
 #include "barnes-hut/physics.h"
 
+#include <errno.h>
 #include <math.h>
 #include <string.h>
 #include <tgmath.h>
@@ -21,19 +22,24 @@ struct octant_insertion;
 
 static void octant_init(struct octant *octant, const struct vec3 *center,
 	struct vec3 corner);
-static void octant_insert_child(struct octant *octant, const struct vec3 *pos,
-	scalar_t len);
-static void octant_insert_leaf(struct octant *octant, const struct vec3 *pos,
+static error_t octant_insert_child(struct octant *octant,
+	const struct vec3 *pos, scalar_t len);
+static error_t octant_insert_leaf(struct octant *octant, const struct vec3 *pos,
 	const struct octant_insertion *insertion);
 static inline bool octant_is_leaf(const struct octant *octant);
 
 /* Octant insertion (threadsafe) */
 
-static void octant_insert_child_threadsafe(struct octant *octant,
+struct octant_insert_result {
+	octant_id_t id;
+	error_t error;
+};
+
+static error_t octant_insert_child_threadsafe(struct octant *octant,
 	const struct vec3 *pos, scalar_t child_len, struct octant_cache *cache);
-static octant_id_t octant_insert_leaf_threadsafe(struct octant *octant,
-	const struct vec3 *pos, const struct octant_insertion *insertion,
-	struct octant_cache *cache);
+static struct octant_insert_result octant_insert_leaf_threadsafe(
+	struct octant *octant, const struct vec3 *pos,
+	const struct octant_insertion *insertion, struct octant_cache *cache);
 static inline bool octant_try_convert_leaf_threadsafe(struct octant *octant);
 static inline bool octant_try_absorb_threadsafe(struct octant *octant,
 	const struct vec3 *pos, scalar_t child_len);
@@ -87,11 +93,6 @@ static inline void vec3_assign_muladd(struct vec3 *restrict v,
 
 static inline bool scalar_eql(scalar_t a, scalar_t b);
 static inline scalar_t scalar_sq(scalar_t x);
-static inline scalar_t scalar_max(scalar_t a, scalar_t b);
-static inline scalar_t scalar_sqrt(scalar_t x);
-static inline scalar_t scalar_abs(scalar_t x);
-
-static scalar_t theta_threshold(scalar_t len);
 
 /* Particle */
 
@@ -175,47 +176,52 @@ octant_tree_init(const struct particle particles[static particle_count],
 	return (root);
 }
 
-extern void
+extern error_t
 octant_insert(struct octant *octant, const struct vec3 *pos, scalar_t len)
 {
 	const scalar_t child_len = len / 2.0;
+	error_t error;
+
 	if (octant_is_leaf(octant)) {
 		if (octant_absorbs(octant, pos, child_len)) {
 			octant->center.mass += options->mass;
-			return;
+			return 0;
 		}
 
 		const struct octant_insertion insertion = octant_insertion_prepare(
 			octant, pos, child_len);
-		octant_insert_leaf(octant, pos, &insertion);
+		if ((error = octant_insert_leaf(octant, pos, &insertion)))
+			return error;
 		octant->flags = OCTANT_IS_NODE;
 	}
 
 	/* Recursively insert the particle. */
-	octant_insert_child(octant, pos, child_len);
+	return octant_insert_child(octant, pos, child_len);
 }
 
-extern void
+extern error_t
 octant_insert_threadsafe(struct octant *octant, const struct vec3 *pos,
 	scalar_t len, struct octant_cache *cache)
 {
 	const scalar_t child_len = len / 2.0;
+	struct octant_insert_result result;
 
 	if (octant_try_absorb_threadsafe(octant, pos, child_len))
-		return;
+		return 0;
 
 	if (octant_try_convert_leaf_threadsafe(octant)) {
 		const struct octant_insertion insertion = octant_insertion_prepare(
 			octant, pos, child_len);
-		const octant_id_t id = octant_insert_leaf_threadsafe(octant, pos,
-			&insertion, cache);
+		result = octant_insert_leaf_threadsafe(octant, pos, &insertion, cache);
+		if (result.error)
+			return (result.error);
 
-		if (id != octant_invalid_id)
+		if (result.id != octant_invalid_id)
 			octant_insert_child_threadsafe(octant, &octant->center.pos,
 				child_len, cache);
 	}
 
-	octant_insert_child_threadsafe(octant, pos, child_len, cache);
+	return octant_insert_child_threadsafe(octant, pos, child_len, cache);
 }
 
 extern struct vec3
@@ -320,7 +326,7 @@ octant_init(struct octant *octant, const struct vec3 *center,
 	memset(octant->children, 0, sizeof(octant->children));
 }
 
-static void
+static error_t
 octant_insert_child(struct octant *octant, const struct vec3 *pos,
 	scalar_t child_len)
 {
@@ -329,22 +335,28 @@ octant_insert_child(struct octant *octant, const struct vec3 *pos,
 	const octant_id_t id = octant->children[insertion.child_idx];
 	struct octant *child = octant_arena_resolve(&octant_arena, id);
 	if (child != nullptr)
-		octant_insert(child, pos, child_len);
+		return octant_insert(child, pos, child_len);
 	else
-		octant_insert_leaf(octant, pos, &insertion);
+		return octant_insert_leaf(octant, pos, &insertion);
 }
 
-static void
+static error_t
 octant_insert_leaf(struct octant *octant, const struct vec3 *pos,
 	const struct octant_insertion *insertion)
 {
 	const octant_id_t id = octant_arena_alloc(&octant_arena);
 	struct octant *child = octant_arena_resolve(&octant_arena, id);
 	if (unlikely(child == nullptr))
+#ifdef OPTION_ABORT_OOM
 		abort_oom();
+#else
+		return ENOMEM;
+#endif /* OPTION_ABORT_OOM */
 
 	octant->children[insertion->child_idx] = id;
 	octant_init(child, pos, insertion->corner);
+
+	return 0;
 }
 
 static inline bool
@@ -355,7 +367,7 @@ octant_is_leaf(const struct octant *octant)
 
 /* Octant insertion (threadsafe) */
 
-static void
+static error_t
 octant_insert_child_threadsafe(struct octant *octant, const struct vec3 *pos,
 	scalar_t child_len, struct octant_cache *cache)
 {
@@ -366,23 +378,32 @@ octant_insert_child_threadsafe(struct octant *octant, const struct vec3 *pos,
 		acquire);
 	struct octant *child = octant_arena_resolve(&octant_arena, id);
 	if (child == nullptr) {
-		id = octant_insert_leaf_threadsafe(octant, pos, &insertion, cache);
-		child = octant_arena_resolve(&octant_arena, id);
+		struct octant_insert_result result = octant_insert_leaf_threadsafe(
+			octant, pos, &insertion, cache);
+		if (result.error)
+			return result.error;
+
+		child = octant_arena_resolve(&octant_arena, result.id);
 		if (child == nullptr)
-			return;
+			return 0;
 	}
 
 	octant_insert_threadsafe(child, pos, child_len, cache);
+	return 0;
 }
 
-static octant_id_t
+static struct octant_insert_result
 octant_insert_leaf_threadsafe(struct octant *octant, const struct vec3 *pos,
 	const struct octant_insertion *insertion, struct octant_cache *cache)
 {
 	const octant_id_t id = octant_cache_alloc(cache);
 	struct octant *child = octant_arena_resolve(&octant_arena, id);
 	if (unlikely(child == nullptr))
-		unreachable();
+#ifdef OPTION_ABORT_OOM
+		abort_oom();
+#else
+		return (struct octant_insert_result) { octant_invalid_id, ENOMEM };
+#endif /* OPTION_ABORT_OOM */
 
 	octant_init(child, pos, insertion->corner);
 	octant_id_t expected = octant_invalid_id;
@@ -391,7 +412,7 @@ octant_insert_leaf_threadsafe(struct octant *octant, const struct vec3 *pos,
 		acquire);
 
 	if (likely(success))
-		return octant_invalid_id;
+		return (struct octant_insert_result) { octant_invalid_id, 0 };
 
 	/*
 	 * If the CAS failed and another non-null octant ID was found at the
@@ -400,7 +421,7 @@ octant_insert_leaf_threadsafe(struct octant *octant, const struct vec3 *pos,
 	 * instead insert its current particle within that found octant.
 	 */
 	octant_cache_drop_last(cache);
-	return expected;
+	return (struct octant_insert_result) { expected, 0 };
 }
 
 static inline bool

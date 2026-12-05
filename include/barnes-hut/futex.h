@@ -4,7 +4,6 @@
 #include <limits.h>
 #include <stdint.h>
 
-#include "barnes-hut/def.h"
 #include "barnes-hut/types.h"
 
 static inline error_t futex_wait(uint32_t *ptr, uint32_t expected);

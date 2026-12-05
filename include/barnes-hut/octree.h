@@ -44,9 +44,9 @@ struct octant {
 
 extern struct octant *octant_tree_init(
 	const struct particle particles[static particle_count], scalar_t radius);
-extern void octant_insert(struct octant *octant, const struct vec3 *pos,
+extern error_t octant_insert(struct octant *octant, const struct vec3 *pos,
 	scalar_t len);
-extern void octant_insert_threadsafe(struct octant *octant,
+extern error_t octant_insert_threadsafe(struct octant *octant,
 	const struct vec3 *pos, scalar_t len, struct octant_cache *cache);
 /*
  * Re-centers this octant alongside all of its children and returns its

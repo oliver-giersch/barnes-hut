@@ -5,20 +5,9 @@
 #include <threads.h>
 
 #include "barnes-hut/def.h"
-#include "barnes-hut/futex.h"
 #include "barnes-hut/numa.h"
 #include "barnes-hut/physics.h"
 #include "barnes-hut/types.h"
-
-enum thread_state : int {
-	THREAD_IDLE = 0,
-	THREAD_EXIT = 1,
-	THREAD_RANDOMIZE = 2,
-	THREAD_SORT = 3,
-	THREAD_BUILD = 4,
-	THREAD_RECENTER = 5,
-	THREAD_SIMULATE = 6,
-};
 
 struct thread_pool;
 
@@ -34,17 +23,25 @@ struct thread_pool_worker {
 		uint32_t state;
 	} attr_cache_line_aligned;
 
+	/* The worker task specific arguments and results. */
 	struct {
+		/*
+		 * The worker's exclusive subslice of the particle array.
+		 *
+		 * NOTE: used for randomization and sorting.
+		 */
 		struct particle *particles;
-		struct octant *root;
+		/* The worker's particle slice length. */
 		size_t particle_count;
+
+		scalar_t max_dist_sq;
 		error_t error;
-		scalar_t len;
 	} attr_cache_line_aligned;
 };
 
+/* A fixed number thread pool for work scheduling. */
 struct thread_pool {
-	/* Thread pool constants. */
+	/* The thread pool constants. */
 	struct {
 		/* The global particle array. */
 		struct particle *particles;
@@ -54,9 +51,14 @@ struct thread_pool {
 		size_t worker_count;
 	} attr_cache_line_aligned;
 
+	/* The main worker and pool coordination state. */
 	struct {
 		struct thread_pool_worker main_worker;
 		uint32_t running_count;
+		/* The current root octant of the tree. */
+		struct octant *root;
+		/* The current radius of the simulated universe. */
+		scalar_t radius;
 	} attr_cache_line_aligned;
 
 	struct thread_pool_task_node {
@@ -68,11 +70,12 @@ struct thread_pool {
 };
 
 extern struct thread_pool *thread_pool_init(
-	struct particle particles[static particle_count], size_t threads);
+	struct particle particles[static particle_count], size_t threads,
+	scalar_t radius);
 extern void thread_pool_destroy(struct thread_pool *pool);
 extern void thread_pool_randomize(struct thread_pool *pool,
 	struct particle particles[static particle_count], scalar_t radius);
-extern scalar_t thread_pool_build(struct thread_pool *pool,
+extern error_t thread_pool_build(struct thread_pool *pool,
 	const struct particle particles[static particle_count], scalar_t radius);
 extern scalar_t thread_pool_simulate(struct thread_pool *pool);
 

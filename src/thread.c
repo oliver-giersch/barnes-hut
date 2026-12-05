@@ -1,14 +1,15 @@
 #include "barnes-hut/thread.h"
 
-#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <tgmath.h>
 #include <threads.h>
 
 #include "barnes-hut/def.h"
+#include "barnes-hut/futex.h"
 #include "barnes-hut/numa.h"
 #include "barnes-hut/octree.h"
 #include "barnes-hut/options.h"
@@ -16,10 +17,23 @@
 #include "barnes-hut/rng.h"
 #include "barnes-hut/types.h"
 
+enum thread_state : uint32_t {
+	THREAD_IDLE = 0,
+	THREAD_EXIT = 1,
+};
+
+enum thread_task : uint32_t {
+	THREAD_TASK_RANDOMIZE = 2,
+	THREAD_TASK_SORT = 3,
+	THREAD_TASK_BUILD = 4,
+	THREAD_TASK_RECENTER = 5,
+	THREAD_TASK_SIMULATE = 6,
+};
+
 static constexpr size_t thread_pool_alignment = 4096;
 static constexpr size_t pool_mask = thread_pool_alignment - 1;
 
-static void thread_pool_run(struct thread_pool *pool, enum thread_state task);
+static void thread_pool_run(struct thread_pool *pool, enum thread_task task);
 static void thread_pool_wait_done(struct thread_pool *pool);
 static void thread_pool_notify_done(struct thread_pool *pool);
 
@@ -29,21 +43,23 @@ struct batch {
 };
 
 static bool thread_pool_next_batch(struct thread_pool *pool,
-	struct particle particles[], struct batch *batch);
+	struct batch *batch);
 static bool thread_pool_next_subtree(struct thread_pool *pool,
 	uint8_t *sub_tree);
 
 /* Worker thread */
 
 static error_t thread_pool_worker_main(void *arg);
+static error_t thread_pool_worker_run(struct thread_pool_worker *worker,
+	enum thread_task task);
 static void thread_pool_worker_randomize(struct thread_pool_worker *worker,
 	size_t len, struct particle particles[static len], scalar_t radius);
-static void thread_pool_worker_build(struct thread_pool_worker *worker,
-	struct particle particles[], struct octant *root, scalar_t len);
+static error_t thread_pool_worker_build(struct thread_pool_worker *worker,
+	struct octant *root, scalar_t len);
 static void thread_pool_worker_recenter(struct thread_pool_worker *worker,
 	struct octant *root);
 static scalar_t thread_pool_worker_simulate(struct thread_pool_worker *worker,
-	size_t len, struct particle particles[static len], struct octant *root);
+	struct octant *root, scalar_t len);
 static void thread_pool_worker_exit(struct thread_pool_worker *worker);
 
 /* Utility */
@@ -78,7 +94,7 @@ static void progress_bar_print(struct progress_bar *bar,
 
 extern struct thread_pool *
 thread_pool_init(struct particle particles[static particle_count],
-	size_t threads)
+	size_t threads, scalar_t radius)
 {
 	unsigned error_thread = 0;
 	error_t error;
@@ -107,6 +123,7 @@ thread_pool_init(struct particle particles[static particle_count],
 	pool->main_worker.is_ready = false;
 	pool->main_worker.state = THREAD_IDLE;
 	pool->running_count = (uint32_t)(threads - 1);
+	pool->radius = radius;
 
 	/* Initialize the NUMA task distribution nodes. */
 	const size_t particles_per_node = particle_count / numa_node_count;
@@ -154,7 +171,6 @@ error_destroy_threads:
 		thrd_join(pool->workers[i]->thread, &error);
 	}
 
-error_destroy_pool:
 	free_aligned_sized(pool, thread_pool_alignment, thread_pool_size);
 	return nullptr;
 }
@@ -179,36 +195,71 @@ thread_pool_destroy(struct thread_pool *pool)
 
 // FIXME: need to pin the main thread somewhere ..
 
-extern scalar_t
+extern error_t
 thread_pool_build(struct thread_pool *pool,
 	const struct particle particles[static particle_count], scalar_t radius)
 {
-	struct octant *root = octant_tree_init(particles, radius);
-	const scalar_t len = radius * 2.0;
+	progress_bar_reset();
 
+	/* Set the relevant pool state *before* starting the workers. */
+	pool->root = octant_tree_init(particles, radius);
+	pool->radius = radius;
+	pool->task_nodes[0].work_idx = 1;
+
+	/* Signal each worker to start building. */
+	thread_pool_run(pool, THREAD_TASK_BUILD);
+
+	/* Check for worker errors during build. */
+	error_t error;
 	for (unsigned i = 0; i < pool->worker_count; i++)
-		pool->workers[i]->len = len;
+		if ((error = pool->workers[i]->error) != 0)
+			return error;
 
-	pool->task_nodes[0].work_idx = 1; // FIXME: atomic store?
-	thread_pool_run(pool, THREAD_BUILD);
+	/* Reset the work index and signal threads to recenter distinct subtrees */
+	pool->task_nodes[0].work_idx = 0;
+	thread_pool_run(pool, THREAD_TASK_RECENTER);
 
+	/* Recenter the uppermost levels. */
+	(void)octant_recenter(pool->root);
+
+	return 0;
+}
+
+extern scalar_t
+thread_pool_simulate(struct thread_pool *pool)
+{
+	progress_bar_reset();
+
+	pool->task_nodes[0].work_idx = 0;
+
+	/* Signal each worker to start building. */
+	thread_pool_run(pool, THREAD_TASK_BUILD);
+
+	/* Calculate the new maximum extent of the universe. */
+	scalar_t max_dist_sq = 0.0;
 	for (unsigned i = 0; i < pool->worker_count; i++)
-		if (pool->workers[i]->error != 0)
-			return FP_NAN; // FIXME: return int/error
+		if (pool->workers[i]->max_dist_sq > max_dist_sq)
+			max_dist_sq = pool->workers[i]->max_dist_sq;
 
-	// FIXME: (parallel?) update center?
-	pool->task_nodes[0].work_idx = 0; // FIXME: atomic store?
-	thread_pool_run(pool, THREAD_RECENTER);
-
-	/* Recenter the uppermost level. */
-	(void)octant_recenter(root);
+	const scalar_t max_dist = sqrt(max_dist_sq);
+	return max_dist / 2.0;
 }
 
 static void
-thread_pool_run(struct thread_pool *pool, enum thread_state task)
+thread_pool_run(struct thread_pool *pool, enum thread_task task)
 {
-	// set run count
-	// for each worker: set task and wake
+	/* Set the running count. */
+	atomic_store(&pool->running_count, pool->worker_count - 1, relaxed);
+	/* Notify each worker thread to begin working on the given task. */
+	for (unsigned i = 1; i < pool->worker_count; i++) {
+		atomic_store(&pool->workers[i]->state, (uint32_t)task, release);
+		futex_wake(&pool->workers[i]->state, 1);
+	}
+
+	/* Run the given task on the main worker thread. */
+	thread_pool_worker_run(&pool->main_worker, task);
+	/* Wait until all workers are done. */
+	thread_pool_wait_done(pool);
 }
 
 static void
@@ -217,8 +268,7 @@ thread_pool_wait_done(struct thread_pool *pool)
 	int running_count;
 
 	while (true) {
-		running_count = atomic_load(&pool->running_count, acquire);
-		if (running_count == 0)
+		if ((running_count = atomic_load(&pool->running_count, acquire)) == 0)
 			return;
 
 		futex_wait(&pool->running_count, running_count);
@@ -236,8 +286,7 @@ thread_pool_notify_done(struct thread_pool *pool)
 }
 
 static bool
-thread_pool_next_batch(struct thread_pool *pool, struct particle particles[],
-	struct batch *batch)
+thread_pool_next_batch(struct thread_pool *pool, struct batch *batch)
 {
 	const size_t task_size = pool->step_task_size;
 	const size_t start = atomic_fetch_add(
@@ -246,12 +295,13 @@ thread_pool_next_batch(struct thread_pool *pool, struct particle particles[],
 	if (start > particle_count)
 		return false;
 
-	const size_t end = (start + task_size < particle_count) ? start + task_size
-															: particle_count;
+	const size_t end = (start + task_size < particle_count)
+		? start + task_size //
+		: particle_count;
 
 	*batch = (struct batch) {
-		.start = particles + start,
-		.end = particles + end,
+		.start = pool->particles + start,
+		.end = pool->particles + end,
 	};
 
 	return true;
@@ -263,6 +313,7 @@ thread_pool_next_subtree(struct thread_pool *pool, uint8_t *sub_tree)
 	struct thread_pool_task_node *node = &pool->task_nodes[numa_node_id];
 	const size_t next = atomic_fetch_add(&node->work_idx, 1, relaxed);
 
+	// FIXME: currently allows for nodes*64 subtrees
 	if (next >= octant_children * octant_children)
 		return false;
 
@@ -290,12 +341,10 @@ thread_pool_worker_main(void *arg)
 	atomic_store(&pool->workers[idx], &worker, release);
 	thread_pool_notify_done(pool);
 
-	// atomic release-store
-	// futex_wake_one
-
-	// then loop forever, waiting for tasks
+	/* Loop & receive new tasks, sleeping in between. */
+	error_t error = 0;
 	while (true) {
-		const int state = atomic_load(&worker.state, acquire);
+		const uint32_t state = atomic_load(&worker.state, acquire);
 		if (state == THREAD_IDLE) {
 			futex_wait(&worker.state, THREAD_IDLE);
 			continue;
@@ -303,26 +352,47 @@ thread_pool_worker_main(void *arg)
 			break;
 
 		assert(worker.is_ready, "");
-		if (state == THREAD_RANDOMIZE)
-			thread_pool_worker_randomize(&worker, worker.particle_count,
-				worker.particles, worker.radius);
-		else if (state == THREAD_SORT)
-			;
-		else if (state == THREAD_BUILD)
-			// publish the "local" extent!
-			thread_pool_worker_build(&worker, worker.particles, worker.root,
-				worker.len);
-		else if (state == THREAD_SIMULATE)
-			thread_pool_worker_simulate(&worker, worker.particle_count,
-				worker.particles, worker.root);
-
-		else
-			unreachable();
+		const enum thread_task task = (enum thread_task)state;
+		if ((error = thread_pool_worker_run(&worker, task)))
+			break;
 	}
 
-out:
 	thread_pool_notify_done(pool);
 	return (error);
+}
+
+static error_t
+thread_pool_worker_run(struct thread_pool_worker *worker, enum thread_task task)
+{
+	struct thread_pool *pool = worker->pool;
+
+	switch (task) {
+	case THREAD_TASK_RANDOMIZE:
+		thread_pool_worker_randomize(worker, worker->particle_count,
+			worker->particles, pool->radius);
+		break;
+	case THREAD_TASK_SORT:
+		unreachable();
+		break;
+	case THREAD_TASK_BUILD:
+		error_t error = thread_pool_worker_build(worker, pool->root,
+			pool->radius);
+		if (error)
+			return error;
+		break;
+	case THREAD_TASK_RECENTER:
+		thread_pool_worker_recenter(worker, pool->root);
+		break;
+	case THREAD_TASK_SIMULATE:
+		thread_pool_worker_simulate(worker, pool->root, 2.0 * pool->radius);
+		break;
+	default:
+		unreachable();
+	}
+
+	// TODO: notify done, here or at callsite?
+
+	return 0;
 }
 
 static void
@@ -336,22 +406,28 @@ thread_pool_worker_randomize(struct thread_pool_worker *worker, size_t len,
 		particle_randomize(&particles[i], radius, options->flat, &rng);
 }
 
-static void
-thread_pool_worker_build(struct thread_pool_worker *worker,
-	struct particle particles[], struct octant *root, scalar_t len)
+static error_t
+thread_pool_worker_build(struct thread_pool_worker *worker, struct octant *root,
+	scalar_t len)
 {
 	struct progress_bar progress = progress_bar_init();
+	struct octant_cache cache = { };
+	error_t error = 0;
 
 	struct batch batch;
-	while (thread_pool_next_batch(worker->pool, particles, &batch)) {
+	while (thread_pool_next_batch(worker->pool, &batch)) {
 		struct particle *particle;
 		for (particle = batch.start; particle < batch.end; particle++) {
-			octant_insert_threadsafe(root, &particle->pos, len, nullptr);
+			error = octant_insert_threadsafe(root, &particle->pos, len, &cache);
+			if (error)
+				goto out;
 			progress_bar_print(&progress, worker);
 		}
 	}
 
+out:
 	progress_bar_destroy(&progress);
+	return error;
 }
 
 static void
@@ -364,8 +440,8 @@ thread_pool_worker_recenter(struct thread_pool_worker *worker,
 }
 
 static scalar_t
-thread_pool_worker_simulate(struct thread_pool_worker *worker, size_t len,
-	struct particle particles[static len], struct octant *root)
+thread_pool_worker_simulate(struct thread_pool_worker *worker,
+	struct octant *root, scalar_t len)
 {
 	const scalar_t theta_threshold = (len / options->theta) *
 		(len / options->theta);
@@ -373,7 +449,7 @@ thread_pool_worker_simulate(struct thread_pool_worker *worker, size_t len,
 	scalar_t max_dist_sq = 0.0;
 
 	struct batch batch;
-	while (thread_pool_next_batch(worker->pool, particles, &batch)) {
+	while (thread_pool_next_batch(worker->pool, &batch)) {
 		for (struct particle *p = batch.start; p < batch.end; p++) {
 			const scalar_t dist_sq = particle_update(p, root, len,
 				theta_threshold);
@@ -413,7 +489,10 @@ thread_pool_step_size(size_t total_size, size_t worker_count)
 static inline void *
 thread_ctx_compose(struct thread_pool *pool, unsigned idx)
 {
-	// assert(idx < thread_pool_alignment);
+	assert(idx < thread_pool_alignment, "unsupported number of threads");
+	assert(((uintptr_t)pool & (thread_pool_alignment - 1)) == 0,
+		"invalid thread pool alignment");
+
 	uintptr_t composed = (uintptr_t)pool;
 	composed |= (uintptr_t)idx;
 
