@@ -62,6 +62,8 @@ main(int argc, char *argv[static argc])
 {
 	error_t error;
 
+	fprintf(stderr, "%s\n", BUILD_ID);
+
 	/* Parse program options in argv. */
 	if ((error = options_parse(argc, argv)) == ERROR_EXIT_EARLY)
 		return 0;
@@ -78,6 +80,7 @@ main(int argc, char *argv[static argc])
 
 	/* Allocate (mmap) particle memory. */
 	particle_count = options->particles;
+	// TODO: implement mmap from binary file (w/header)
 	struct particle *particles = mmap_memory(particle_count,
 		sizeof(struct particle), &error);
 	if (particles == nullptr)
@@ -105,6 +108,9 @@ main(int argc, char *argv[static argc])
 		options->radius);
 	if (pool == nullptr)
 		goto destroy_numa;
+
+	/* Randomize all particle coordinates. */
+	thread_pool_randomize(pool, particles, options->radius);
 
 	struct context ctx = {
 		.pool = pool,
@@ -242,7 +248,7 @@ mmap_memory(size_t count, size_t size, error_t *error)
 		return nullptr;
 
 	for (addr = next_addr; addr <= vm_range_end; addr += vm_range_start) {
-		void *ptr = mmap((void *)addr, size, PROT_READ | PROT_WRITE,
+		void *ptr = mmap((void *)addr, len, PROT_READ | PROT_WRITE,
 			MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 
 		if (ptr != MAP_FAILED) {

@@ -1,7 +1,10 @@
 include options.mk
 
+# 1. Reproducible override: Uses environment/CLI GIT_REV if set, otherwise queries git
+BUILD_ID ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+
 CFLAGS := --std=c23 -Werror -Wall -Wpedantic -MMD -g
-CDEFS  := -D_DEFAULT_SOURCE
+CDEFS  := -D_DEFAULT_SOURCE -DBUILD_ID="\"$(BUILD_ID)\""
 
 OPTFLAGS := -O3 -march=native -mtune=native -fno-math-errno -fno-trapping-math
 
