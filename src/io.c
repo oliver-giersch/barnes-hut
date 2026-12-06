@@ -37,5 +37,6 @@ parse_header(size_t len, const char header[static len])
 	size_t i = 0;
 	for (; i < len; i++) {
 		if (header[i] == ',')
+			;
 	}
 }

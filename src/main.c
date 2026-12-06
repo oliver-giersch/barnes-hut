@@ -237,6 +237,12 @@ simulate(struct thread_pool *pool, long *simulate_us)
 }
 
 static void *
+mmap_file(const char path[], error_t *error)
+{
+	// header: buildid,radius,particles,particle_size
+}
+
+static void *
 mmap_memory(size_t count, size_t size, error_t *error)
 {
 	static uintptr_t next_addr = vm_range_start;
