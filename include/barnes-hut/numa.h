@@ -37,7 +37,7 @@ numa_init(unsigned threads, enum numa_policy policy, bool use_hyperthreads)
 	(void)threads;
 	(void)policy;
 	(void)use_hyperthreads;
-	return (ERROR_SUCCESS);
+	return (threads);
 }
 
 static inline error_t

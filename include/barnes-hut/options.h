@@ -5,6 +5,11 @@
 
 #include "barnes-hut/types.h"
 
+enum build_mode {
+	BUILD_MODE_SINGLE_THREADED,
+	BUILD_MODE_MULTI_THREADED,
+};
+
 /*
  * The set of accepted program arguments and options.
  *
@@ -26,6 +31,8 @@ struct options {
 	unsigned seed;
 	/* (o) The step interval for resorting particles (0 = never). */
 	unsigned sort_steps;
+	/* (b) The mode used for building the universe tree in each step. */
+	enum build_mode build_mode;
 	/* (f) The flag for enabling a flat universe. */
 	bool flat;
 	/* (v) The flag for enabling verbose output. */

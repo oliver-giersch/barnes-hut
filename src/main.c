@@ -16,6 +16,10 @@
 #include "barnes-hut/thread.h"
 #include "barnes-hut/types.h"
 
+struct octant_arena octant_arena;
+size_t octant_count = 0;
+size_t particle_count = 0;
+
 struct context {
 	struct thread_pool *pool;
 	struct particle *particles;
@@ -30,7 +34,7 @@ static constexpr uintptr_t vm_range_end = 0x0000800000000000ULL;
 static error_t run_simulation(void *args);
 static void sort_particles(struct thread_pool *pool,
 	struct particle particles[static particle_count], long *sort_us);
-static void build_tree(struct thread_pool *pool,
+static error_t build_tree(struct thread_pool *pool,
 	const struct particle particles[static particle_count], scalar_t radius,
 	long *build_us);
 static scalar_t simulate(struct thread_pool *pool, long *simulate_us);
@@ -137,6 +141,7 @@ run_simulation(void *args)
 	struct thread_pool *pool = ctx->pool;
 	struct particle *particles = ctx->particles;
 	scalar_t radius = ctx->radius;
+	error_t error;
 
 	unsigned step = 0;
 	while (has_next_step(step)) {
@@ -149,7 +154,8 @@ run_simulation(void *args)
 			print_sort(sort_us);
 
 			long build_us;
-			build_tree(pool, particles, radius, &build_us);
+			if ((error = build_tree(pool, particles, radius, &build_us)))
+				return error;
 			print_build(build_us);
 
 			if (!render_wait())
@@ -179,7 +185,7 @@ sort_particles(struct thread_pool *pool,
 	*sort_us = 0;
 }
 
-static void
+static error_t
 build_tree(struct thread_pool *pool,
 	const struct particle particles[static particle_count], scalar_t radius,
 	long *build_us)
@@ -187,10 +193,28 @@ build_tree(struct thread_pool *pool,
 	struct timespec start, end;
 
 	clock_gettime(CLOCK_MONOTONIC, &start);
-	thread_pool_build(pool, particles, radius);
+	switch (options->build_mode) {
+	case BUILD_MODE_SINGLE_THREADED:
+		struct octant *root = octant_tree_init(particles);
+		if (root == nullptr)
+			return ENOMEM;
+
+		const struct vec3 corner = { -radius, -radius, -radius };
+		for (size_t i = 1; i < particle_count; i++)
+			octant_insert(root, &particles[i].pos, &corner, radius);
+		octant_recenter(root);
+		break;
+	case BUILD_MODE_MULTI_THREADED:
+		error_t error;
+		if ((error = thread_pool_build(pool, particles, radius)))
+			return error;
+		break;
+	}
+
 	clock_gettime(CLOCK_MONOTONIC, &end);
 
 	*build_us = tv_us_diff(&start, &end);
+	return 0;
 }
 
 static scalar_t
@@ -310,7 +334,7 @@ print_options(void)
 {
 	char buf[128];
 
-	if (options->verbose)
+	if (!options->verbose)
 		return;
 
 	static constexpr char fmt[] =
@@ -419,6 +443,17 @@ static inline double
 us2s(long us)
 {
 	return (double)us / 1'000'000;
+}
+
+extern attr_noreturn
+__abort_oom(const char *file, const char *function, int line)
+{
+	const unsigned id = numa_node_id;
+	const struct octant_arena_node *node = &octant_arena.nodes[id];
+
+	fprintf(stderr, "%s:%d(%s): allocation failed (NUMA=%u, %zu/%zu)", file,
+		line, function, id, (size_t)node->idx, (size_t)node->len);
+	abort();
 }
 
 extern attr_noreturn

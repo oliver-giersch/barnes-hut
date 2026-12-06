@@ -1,5 +1,6 @@
 #include "barnes-hut/thread.h"
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -202,7 +203,8 @@ thread_pool_build(struct thread_pool *pool,
 	progress_bar_reset();
 
 	/* Set the relevant pool state *before* starting the workers. */
-	pool->root = octant_tree_init(particles, radius);
+	if ((pool->root = octant_tree_init(particles)) == nullptr)
+		return ENOMEM;
 	pool->radius = radius;
 	pool->task_nodes[0].work_idx = 1;
 
@@ -418,7 +420,9 @@ thread_pool_worker_build(struct thread_pool_worker *worker, struct octant *root,
 	while (thread_pool_next_batch(worker->pool, &batch)) {
 		struct particle *particle;
 		for (particle = batch.start; particle < batch.end; particle++) {
-			error = octant_insert_threadsafe(root, &particle->pos, len, &cache);
+			struct vec3 corner = { -len, -len, -len };
+			error = octant_insert_threadsafe(root, &particle->pos, &corner, len,
+				&cache);
 			if (error)
 				goto out;
 			progress_bar_print(&progress, worker);

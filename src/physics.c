@@ -20,10 +20,17 @@ static constexpr struct vec3 zero_vec = { 0.0, 0.0, 0.0 };
 
 struct octant_insertion;
 
-static void octant_init(struct octant *octant, const struct vec3 *center,
-	struct vec3 corner);
+static void octant_init(struct octant *octant, const struct vec3 *center);
+static void octant_update_accel(const struct octant *octant,
+	const struct vec3 *pos, scalar_t len, scalar_t theta_threshold,
+	struct vec3 *accel);
+static inline void octant_accel_assign_add(const struct vec3 *diff,
+	scalar_t distance, mass_t mass, struct vec3 *accel);
+
+/* Octant insertion (single-threaded) */
+
 static error_t octant_insert_child(struct octant *octant,
-	const struct vec3 *pos, scalar_t len);
+	const struct vec3 *pos, const struct octant_insertion *insertion);
 static error_t octant_insert_leaf(struct octant *octant, const struct vec3 *pos,
 	const struct octant_insertion *insertion);
 static inline bool octant_is_leaf(const struct octant *octant);
@@ -36,14 +43,14 @@ struct octant_insert_result {
 };
 
 static error_t octant_insert_child_threadsafe(struct octant *octant,
-	const struct vec3 *pos, scalar_t child_len, struct octant_cache *cache);
+	const struct vec3 *pos, const struct octant_insertion *insertion,
+	struct octant_cache *cache);
 static struct octant_insert_result octant_insert_leaf_threadsafe(
 	struct octant *octant, const struct vec3 *pos,
 	const struct octant_insertion *insertion, struct octant_cache *cache);
 static inline bool octant_try_convert_leaf_threadsafe(struct octant *octant);
 static inline bool octant_try_absorb_threadsafe(struct octant *octant,
-	const struct vec3 *pos, scalar_t child_len);
-static inline bool octant_is_leaf_threadsafe(const struct octant *octant);
+	const struct vec3 *pos, scalar_t radius);
 
 static inline bool octant_absorbs(const struct octant *octant,
 	const struct vec3 *pos, scalar_t child_len);
@@ -53,11 +60,12 @@ static inline bool octant_is_recentered(const struct octant *octant);
 
 struct octant_insertion {
 	struct vec3 corner;
+	scalar_t half_radius;
 	uint8_t child_idx;
 };
 
-static struct octant_insertion octant_insertion_prepare(
-	const struct octant *octant, const struct vec3 *pos, scalar_t child_len);
+static struct octant_insertion octant_insertion_prepare(const struct vec3 *pos,
+	const struct vec3 *corner, scalar_t radius);
 
 /* Octant cache */
 
@@ -72,6 +80,10 @@ static inline octant_id_t octant_arena_alloc_n_threadsafe(
 	struct octant_arena *arena, unsigned n);
 static inline struct octant *octant_arena_resolve(struct octant_arena *arena,
 	octant_id_t id);
+
+/* Gravity */
+
+static inline scalar_t gravity_accel(mass_t mass, scalar_t dist);
 
 /* Vector */
 
@@ -160,68 +172,75 @@ particle_update(struct particle *particle, const struct octant *root,
 /* Octant */
 
 extern struct octant *
-octant_tree_init(const struct particle particles[static particle_count],
-	scalar_t radius)
+octant_tree_init(const struct particle particles[static particle_count])
 {
 	/* Reset the global arena from the previous run. */
 	octant_arena_reset(&octant_arena);
 
 	const octant_id_t id = octant_arena_alloc(&octant_arena);
 	if (unlikely(id == octant_invalid_id))
+#ifdef OPTION_ABORT_OOM
 		abort_oom();
+#else
+		return nullptr;
+#endif /* OPTION_ABORT_OOM */
 
 	struct octant *root = octant_arena_resolve(&octant_arena, id);
-	octant_init(root, &particles[0].pos, vec3_scalar(-radius));
+	octant_init(root, &particles[0].pos);
 
 	return (root);
 }
 
 extern error_t
-octant_insert(struct octant *octant, const struct vec3 *pos, scalar_t len)
+octant_insert(struct octant *octant, const struct vec3 *pos,
+	const struct vec3 *corner, scalar_t radius)
 {
-	const scalar_t child_len = len / 2.0;
-	error_t error;
+	/*
+	 * Calculate the child index and corner coordinates of the sub-octant into
+	 * which the particle belongs.
+	 */
+	const struct octant_insertion insertion = octant_insertion_prepare(pos,
+		corner, radius);
 
 	if (octant_is_leaf(octant)) {
-		if (octant_absorbs(octant, pos, child_len)) {
-			octant->center.mass += options->mass;
+		if (octant_absorbs(octant, pos, radius)) {
+			octant->mass += options->mass;
 			return 0;
 		}
 
-		const struct octant_insertion insertion = octant_insertion_prepare(
-			octant, pos, child_len);
+		error_t error;
 		if ((error = octant_insert_leaf(octant, pos, &insertion)))
 			return error;
 		octant->flags = OCTANT_IS_NODE;
 	}
 
 	/* Recursively insert the particle. */
-	return octant_insert_child(octant, pos, child_len);
+	return octant_insert_child(octant, pos, &insertion);
 }
 
 extern error_t
 octant_insert_threadsafe(struct octant *octant, const struct vec3 *pos,
-	scalar_t len, struct octant_cache *cache)
+	const struct vec3 *corner, scalar_t radius, struct octant_cache *cache)
 {
-	const scalar_t child_len = len / 2.0;
 	struct octant_insert_result result;
 
-	if (octant_try_absorb_threadsafe(octant, pos, child_len))
+	/* Check and try to absorb the particle's mass if possible. */
+	if (unlikely(octant_try_absorb_threadsafe(octant, pos, radius)))
 		return 0;
 
+	const struct octant_insertion insertion = octant_insertion_prepare(pos,
+		corner, radius);
 	if (octant_try_convert_leaf_threadsafe(octant)) {
-		const struct octant_insertion insertion = octant_insertion_prepare(
-			octant, pos, child_len);
 		result = octant_insert_leaf_threadsafe(octant, pos, &insertion, cache);
 		if (result.error)
 			return (result.error);
 
 		if (result.id != octant_invalid_id)
-			octant_insert_child_threadsafe(octant, &octant->center.pos,
-				child_len, cache);
+			octant_insert_child_threadsafe(octant, &octant->center, &insertion,
+				cache);
 	}
 
-	return octant_insert_child_threadsafe(octant, pos, child_len, cache);
+	return octant_insert_child_threadsafe(octant, pos, &insertion, cache);
 }
 
 extern struct vec3
@@ -230,8 +249,8 @@ octant_recenter(struct octant *octant)
 	struct vec3 mass_moment;
 
 	if (octant_is_leaf(octant) || unlikely(octant_is_recentered(octant))) {
-		mass_moment = octant->center.pos;
-		vec3_assign_mul(&mass_moment, octant->center.mass);
+		mass_moment = octant->center;
+		vec3_assign_mul(&mass_moment, octant->mass);
 		return mass_moment;
 	}
 
@@ -246,13 +265,13 @@ octant_recenter(struct octant *octant)
 
 		const struct vec3 child_center = octant_recenter(child);
 		vec3_assign_add(&mass_moment, &child_center);
-		total_mass += child->center.mass;
+		total_mass += child->mass;
 	}
 
-	octant->center.mass = total_mass;
-	octant->center.pos = mass_moment;
+	octant->mass = total_mass;
+	octant->center = mass_moment;
 	octant->flags = OCTANT_IS_NODE_RECENTERED;
-	vec3_assign_div(&octant->center.pos, octant->center.mass);
+	vec3_assign_div(&octant->center, octant->mass);
 
 	return mass_moment;
 }
@@ -278,27 +297,27 @@ octant_recenter_subtree(struct octant *octant, uint8_t sub_tree)
 	(void)octant_recenter(sub_octant);
 }
 
-extern void
+static void
 octant_update_accel(const struct octant *octant, const struct vec3 *pos,
 	scalar_t len, scalar_t theta_threshold, struct vec3 *accel)
 {
-	struct vec3 diff = octant->center.pos;
-	vec3_assign_sub(&diff, pos);
+	struct vec3 distance_vec = octant->center;
+	vec3_assign_sub(&distance_vec, pos);
 
 	if (octant_is_leaf(octant)) {
-		if (unlikely(!vec3_eql(&diff, &zero_vec))) {
-			const scalar_t distance = vec3_dist(&diff, &zero_vec);
-			vec3_assign_muladd(accel, &diff, distance);
+		if (unlikely(!vec3_eql(&distance_vec, &zero_vec))) {
+			const scalar_t distance = vec3_dist(&distance_vec, &zero_vec);
+			octant_accel_assign_add(&distance_vec, distance, octant->mass,
+				accel);
 		}
 
 		return;
 	}
 
-	const scalar_t distance_sq = vec3_dist_sq(&diff, &zero_vec);
+	const scalar_t distance_sq = vec3_dist_sq(&distance_vec, &zero_vec);
 	if (distance_sq > theta_threshold) {
 		const scalar_t distance = sqrt(distance_sq);
-		vec3_assign_muladd(accel, &diff, distance);
-
+		octant_accel_assign_add(&distance_vec, distance, octant->mass, accel);
 		return;
 	}
 
@@ -314,30 +333,38 @@ octant_update_accel(const struct octant *octant, const struct vec3 *pos,
 }
 
 static void
-octant_init(struct octant *octant, const struct vec3 *center,
-	struct vec3 corner)
+octant_init(struct octant *octant, const struct vec3 *center)
 {
-	octant->center = (struct point_mass) {
-		.pos = *center,
-		.mass = options->mass,
-	};
-	octant->corner = corner;
+	octant->center = *center;
+	octant->mass = options->mass;
 	octant->flags = OCTANT_IS_LEAF;
 	memset(octant->children, 0, sizeof(octant->children));
 }
 
+static inline void
+octant_accel_assign_add(const struct vec3 *diff, scalar_t distance, mass_t mass,
+	struct vec3 *accel)
+{
+	const scalar_t t = gravity_accel(mass, distance);
+
+	accel->x = fma(diff->x, t, accel->x);
+	accel->y = fma(diff->y, t, accel->y);
+	accel->z = fma(diff->z, t, accel->z);
+}
+
+/* Octant insertion (single-threaded) */
+
 static error_t
 octant_insert_child(struct octant *octant, const struct vec3 *pos,
-	scalar_t child_len)
+	const struct octant_insertion *insertion)
 {
-	const struct octant_insertion insertion = octant_insertion_prepare(octant,
-		pos, child_len);
-	const octant_id_t id = octant->children[insertion.child_idx];
+	const octant_id_t id = octant->children[insertion->child_idx];
 	struct octant *child = octant_arena_resolve(&octant_arena, id);
 	if (child != nullptr)
-		return octant_insert(child, pos, child_len);
+		return octant_insert(child, pos, &insertion->corner,
+			insertion->half_radius);
 	else
-		return octant_insert_leaf(octant, pos, &insertion);
+		return octant_insert_leaf(octant, pos, insertion);
 }
 
 static error_t
@@ -354,7 +381,7 @@ octant_insert_leaf(struct octant *octant, const struct vec3 *pos,
 #endif /* OPTION_ABORT_OOM */
 
 	octant->children[insertion->child_idx] = id;
-	octant_init(child, pos, insertion->corner);
+	octant_init(child, pos);
 
 	return 0;
 }
@@ -369,17 +396,14 @@ octant_is_leaf(const struct octant *octant)
 
 static error_t
 octant_insert_child_threadsafe(struct octant *octant, const struct vec3 *pos,
-	scalar_t child_len, struct octant_cache *cache)
+	const struct octant_insertion *insertion, struct octant_cache *cache)
 {
-	const struct octant_insertion insertion = octant_insertion_prepare(octant,
-		pos, child_len);
-
-	octant_id_t id = atomic_load(&octant->children[insertion.child_idx],
+	octant_id_t id = atomic_load(&octant->children[insertion->child_idx],
 		acquire);
 	struct octant *child = octant_arena_resolve(&octant_arena, id);
 	if (child == nullptr) {
 		struct octant_insert_result result = octant_insert_leaf_threadsafe(
-			octant, pos, &insertion, cache);
+			octant, pos, insertion, cache);
 		if (result.error)
 			return result.error;
 
@@ -388,7 +412,8 @@ octant_insert_child_threadsafe(struct octant *octant, const struct vec3 *pos,
 			return 0;
 	}
 
-	octant_insert_threadsafe(child, pos, child_len, cache);
+	octant_insert_threadsafe(child, pos, &insertion->corner,
+		insertion->half_radius, cache);
 	return 0;
 }
 
@@ -405,7 +430,7 @@ octant_insert_leaf_threadsafe(struct octant *octant, const struct vec3 *pos,
 		return (struct octant_insert_result) { octant_invalid_id, ENOMEM };
 #endif /* OPTION_ABORT_OOM */
 
-	octant_init(child, pos, insertion->corner);
+	octant_init(child, pos);
 	octant_id_t expected = octant_invalid_id;
 	octant_id_t *child_id = &octant->children[insertion->child_idx];
 	const bool success = atomic_cmpxchg_strong(child_id, &expected, id, release,
@@ -450,13 +475,13 @@ octant_try_convert_leaf_threadsafe(struct octant *octant)
 
 static inline bool
 octant_try_absorb_threadsafe(struct octant *octant, const struct vec3 *pos,
-	scalar_t child_len)
+	scalar_t radius)
 {
 	enum octant_flags_t flags = atomic_load(&octant->flags, relaxed);
 
 	if ((flags & OCTANT_IS_NODE) != 0)
 		return false;
-	if (!octant_absorbs(octant, pos, child_len))
+	if (!octant_absorbs(octant, pos, radius))
 		return false;
 
 	while (true) {
@@ -477,7 +502,7 @@ octant_try_absorb_threadsafe(struct octant *octant, const struct vec3 *pos,
 		cpu_relax();
 	}
 
-	octant->center.mass += options->mass;
+	octant->mass += options->mass;
 	atomic_store(&octant->flags, OCTANT_IS_LEAF, release);
 	futex_wake_all(&octant->flags);
 
@@ -485,26 +510,10 @@ octant_try_absorb_threadsafe(struct octant *octant, const struct vec3 *pos,
 }
 
 static inline bool
-octant_is_leaf_threadsafe(const struct octant *octant)
-{
-	enum octant_flags_t flags = atomic_load(&octant->flags, relaxed);
-
-	while (true) {
-		if (flags == OCTANT_IS_BUSY) {
-			futex_wait((uint32_t *)&octant->flags, OCTANT_IS_BUSY);
-			flags = atomic_load(&octant->flags, relaxed);
-			continue;
-		}
-
-		return flags == OCTANT_IS_LEAF;
-	}
-}
-
-static inline bool
 octant_absorbs(const struct octant *octant, const struct vec3 *pos,
 	scalar_t child_len)
 {
-	return scalar_eql(child_len, 0.0) || vec3_eql(&octant->center.pos, pos);
+	return scalar_eql(child_len, 0.0) || vec3_eql(&octant->center, pos);
 }
 
 static inline bool
@@ -517,33 +526,34 @@ octant_is_recentered(const struct octant *octant)
 /* Octant insertion */
 
 static struct octant_insertion
-octant_insertion_prepare(const struct octant *octant, const struct vec3 *pos,
-	scalar_t child_len)
+octant_insertion_prepare(const struct vec3 *pos, const struct vec3 *corner,
+	scalar_t radius)
 {
 	struct octant_insertion insertion;
+	insertion.half_radius = radius / 2.0;
 
-	const scalar_t xe = octant->corner.x + child_len;
+	const scalar_t xe = corner->x + insertion.half_radius;
 	if (pos->x > xe) {
 		insertion.corner.x = xe;
 		insertion.child_idx = 1;
 	} else {
-		insertion.corner.x = octant->corner.x;
+		insertion.corner.x = corner->x;
 		insertion.child_idx = 0;
 	}
 
-	const scalar_t ye = octant->corner.y + child_len;
+	const scalar_t ye = corner->y + insertion.half_radius;
 	if (pos->y > ye) {
 		insertion.corner.y = ye;
 		insertion.child_idx += 2;
 	} else
-		insertion.corner.y = octant->corner.y;
+		insertion.corner.y = corner->y;
 
-	const scalar_t ze = octant->corner.z + child_len;
+	const scalar_t ze = corner->z + insertion.half_radius;
 	if (pos->z > ze) {
 		insertion.corner.z = ze;
 		insertion.child_idx += octant_children / 2;
 	} else
-		insertion.corner.y = octant->corner.y;
+		insertion.corner.y = corner->y;
 
 	return insertion;
 }
@@ -642,6 +652,18 @@ octant_arena_resolve(struct octant_arena *arena, octant_id_t id)
 		return (nullptr);
 	return &arena->memory[id];
 #endif /* OPTION_LARGE_SIMULATION */
+}
+
+/* Gravity */
+
+static inline scalar_t
+gravity_accel(mass_t mass, scalar_t dist)
+{
+	static constexpr mass_t G = 6.6726e-11;
+	static constexpr mass_t min_dist = 0.01;
+
+	const mass_t d = fmax(min_dist, (mass_t)dist);
+	return (scalar_t)((G * mass) / (d * d * d));
 }
 
 /* Vector */

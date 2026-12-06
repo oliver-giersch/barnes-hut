@@ -8,6 +8,7 @@ Options:
     -p [THREADS], --threads=[THREADS]  The number of threads to use for the simulation.
     -s [SEED], --seed=[SEED]           The seed for random number generation (0..UINT_MAX).
     -o [STEPS], --optimize=[STEPS]     The step interval for resorting particles (0 = never).
+    -b [MODE], --build=[MODE]          The model used for universe tree building ["single-threaded"|"multi-threaded"]
     -f, --flat                         The flag for enabling generation of a flat galaxy in the x/y plane.
     -v, --verbose                      The flag for enabling verbose output.
     -h, --help                         Print this help and exit.

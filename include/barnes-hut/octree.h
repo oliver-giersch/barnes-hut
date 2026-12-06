@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "barnes-hut/def.h"
 #include "barnes-hut/numa.h"
 #include "barnes-hut/physics.h"
 #include "barnes-hut/types.h"
@@ -35,28 +36,31 @@ enum octant_flags_t : uint32_t {
 
 static constexpr unsigned octant_children = 8;
 
+/*
+ * An octant tree node describing a cube in 3D-space containing a subset of the
+ * universe's particles.
+ */
 struct octant {
-	struct point_mass center;
-	struct vec3 corner;
-	enum octant_flags_t flags;
+	struct vec3 center; // used by build+recenter+simulate
+	// struct vec3 corner; // used by build, store ephemerally on stack perhaps?
+	enum octant_flags_t flags; // used by build+recenter
+	mass_t mass; // used by recenter+simulate
 	octant_id_t children[octant_children];
-};
+} attr_aligned(cache_line_size);
 
 extern struct octant *octant_tree_init(
-	const struct particle particles[static particle_count], scalar_t radius);
+	const struct particle particles[static particle_count]);
 extern error_t octant_insert(struct octant *octant, const struct vec3 *pos,
-	scalar_t len);
+	const struct vec3 *corner, scalar_t radius);
 extern error_t octant_insert_threadsafe(struct octant *octant,
-	const struct vec3 *pos, scalar_t len, struct octant_cache *cache);
+	const struct vec3 *pos, const struct vec3 *corner, scalar_t radius,
+	struct octant_cache *cache);
 /*
  * Re-centers this octant alongside all of its children and returns its
  * accumlated mass-moment.
  */
 extern struct vec3 octant_recenter(struct octant *octant);
 extern void octant_recenter_subtree(struct octant *octant, uint8_t sub_tree);
-extern void octant_update_accel(const struct octant *octant,
-	const struct vec3 *pos, scalar_t len, scalar_t theta_threshold,
-	struct vec3 *accel);
 
 /* ... */
 struct octant_arena_node {

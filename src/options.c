@@ -12,6 +12,10 @@
 static struct options options_storage = {
 	.steps = 10,
 	.particles = 100'000,
+	.mass = 1e12,
+	.radius = 1e3,
+	.threads = 1,
+	.build_mode = BUILD_MODE_MULTI_THREADED,
 	.verbose = false,
 	.flat = false,
 };
@@ -35,7 +39,7 @@ options_parse(int argc, char *argv[argc])
 		OPTION_NO_RENDER
 	};
 
-	static const char *short_opts = "t:n:m:r:p:s:o:hfv";
+	static const char *short_opts = "t:n:m:r:p:s:o:b:hfv";
 	static const char *arg_strs[] = {
 		['t'] = "steps",
 		['n'] = "num",
@@ -44,38 +48,40 @@ options_parse(int argc, char *argv[argc])
 		['p'] = "threads",
 		['s'] = "seed",
 		['o'] = "optimize",
+		['b'] = "build",
 		[OPTION_THETA] = "theta",
 		[OPTION_DT] = "dt",
 		[OPTION_NO_RENDER] = "no-render",
 	};
 
 	static const struct option long_opts[] = {
-		{ "steps", required_argument, NULL, 't' },
-		{ "num", required_argument, NULL, 'n' },
-		{ "mass", required_argument, NULL, 'm' },
-		{ "radius", required_argument, NULL, 'r' },
-		{ "threads", required_argument, NULL, 'p' },
-		{ "seed", required_argument, NULL, 's' },
-		{ "optimize", required_argument, NULL, 'o' },
-		{ "help", no_argument, NULL, 'h' },
-		{ "flat", no_argument, NULL, 'f' },
-		{ "verbose", no_argument, NULL, 'v' },
-		{ "theta", required_argument, NULL, OPTION_THETA },
-		{ "dt", required_argument, NULL, OPTION_DT },
-		{ "file", required_argument, NULL, OPTION_FILE },
-		{ "dump", no_argument, NULL, OPTION_DUMP },
-		{ "no-render", no_argument, NULL, OPTION_NO_RENDER },
+		{ "steps", required_argument, nullptr, 't' },
+		{ "num", required_argument, nullptr, 'n' },
+		{ "mass", required_argument, nullptr, 'm' },
+		{ "radius", required_argument, nullptr, 'r' },
+		{ "threads", required_argument, nullptr, 'p' },
+		{ "seed", required_argument, nullptr, 's' },
+		{ "optimize", required_argument, nullptr, 'o' },
+		{ "build", required_argument, nullptr, 'b' },
+		{ "flat", no_argument, nullptr, 'f' },
+		{ "help", no_argument, nullptr, 'h' },
+		{ "verbose", no_argument, nullptr, 'v' },
+		{ "theta", required_argument, nullptr, OPTION_THETA },
+		{ "dt", required_argument, nullptr, OPTION_DT },
+		{ "file", required_argument, nullptr, OPTION_FILE },
+		{ "dump", no_argument, nullptr, OPTION_DUMP },
+		{ "no-render", no_argument, nullptr, OPTION_NO_RENDER },
 		{ 0, 0, 0, 0 },
 	};
 
 	union {
-		unsigned long long	ull;
-		scalar_t			f;
+		unsigned long long ull;
+		scalar_t f;
 	} arg;
 
 	error_t error = 0;
 	while (true) {
-		const int opt = getopt_long(argc, argv, short_opts, long_opts, NULL);
+		const int opt = getopt_long(argc, argv, short_opts, long_opts, nullptr);
 
 		/* ... */
 		if (opt == -1)
@@ -101,6 +107,18 @@ options_parse(int argc, char *argv[argc])
 			break;
 		case 'p':
 			break;
+		case 's':
+			break;
+		case 'o':
+			break;
+		case 'b':
+			break;
+		case 'h':
+			error = ERROR_EXIT_EARLY;
+			goto out;
+		case 'v':
+			options_storage.verbose = true;
+			break;
 		}
 	}
 
@@ -120,7 +138,7 @@ parse_ull(const char *name, const char *optarg, unsigned long long *ull)
 
 	*ull = strtoull(optarg, &end, 10);
 	if (!parse_ull_failed(optarg, end, ull))
-			return (0);
+		return (0);
 
 	error_t error = errno ? errno : EINVAL;
 	fprintf(stderr, "invalid argument '%s': '%s' %s\n", name, optarg,
@@ -131,18 +149,15 @@ parse_ull(const char *name, const char *optarg, unsigned long long *ull)
 static bool
 parse_ull_failed(const char *optarg, const char *end, unsigned long long *ull)
 {
-	return end == optarg
-		|| *end != '\0'
-		|| *ull == ULLONG_MAX
-		|| errno == ERANGE;
+	return end == optarg || *end != '\0' || *ull == ULLONG_MAX ||
+		errno == ERANGE;
 }
 
 static error_t
 print_usage(const char binary[])
 {
 	static constexpr char fmt[] = {
-		#embed "usage.text"
-		, '\0'
+#embed "usage.text" suffix(, 0) if_empty(0)
 	};
 
 	fprintf(stderr, fmt, binary);
