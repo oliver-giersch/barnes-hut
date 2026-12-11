@@ -2,12 +2,14 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <threads.h>
 #include <time.h>
 
 #include <sys/mman.h>
 
 #include "barnes-hut/def.h"
+#include "barnes-hut/io.h"
 #include "barnes-hut/numa.h"
 #include "barnes-hut/octree.h"
 #include "barnes-hut/options.h"
@@ -31,6 +33,11 @@ static constexpr uintptr_t vm_range_start = 0x0000100000000000ULL;
 /* The virtual memory range end start (65536 TiB). */
 static constexpr uintptr_t vm_range_end = 0x0000800000000000ULL;
 
+static const char *booleans[] = {
+	[false] = "no",
+	[true] = "yes",
+};
+
 static error_t run_simulation(void *args);
 static void sort_particles(struct thread_pool *pool,
 	struct particle particles[static particle_count], long *sort_us);
@@ -41,11 +48,13 @@ static scalar_t simulate(struct thread_pool *pool, long *simulate_us);
 /* Allocates `size` bytes in an exclusive 16TiB range of virtual memory. */
 static void *mmap_memory(size_t count, size_t size, error_t *error);
 
+static error_t print_error(const char reason[], error_t error);
 static void print_build_options(void);
 static void print_options(void);
 static inline void print_header(unsigned step);
 static inline void print_sort(long sort_us);
 static inline void print_build(long build_us);
+static inline void print_simulate(long simulate_us);
 static inline void print_step(unsigned step, scalar_t radius, long sort_us,
 	long build_us, long simulate_us);
 attr_printf_like_n(3, 4) static char *bump_printf(char **ptr, const char *end,
@@ -62,29 +71,33 @@ main(int argc, char *argv[static argc])
 {
 	error_t error;
 
-	fprintf(stderr, "%s\n", BUILD_ID);
-
 	/* Parse program options in argv. */
 	if ((error = options_parse(argc, argv)) == ERROR_EXIT_EARLY)
 		return 0;
 	else if (error != 0)
-		return error;
+		return print_error("Invalid argv options", error);
 
 	print_build_options();
 	print_options();
 
 	/* Determine NUMA topology (if enabled). */
 	if ((error = numa_init(options->threads, NUMA_ROUND_ROBIN, false)) < 0)
-		return error;
+		return -error;
 	const unsigned threads = (unsigned)error;
 
-	/* Allocate (mmap) particle memory. */
-	particle_count = options->particles;
-	// TODO: implement mmap from binary file (w/header)
-	struct particle *particles = mmap_memory(particle_count,
-		sizeof(struct particle), &error);
-	if (particles == nullptr)
-		return error;
+	/* Allocate or map particle memory. */
+	struct particle *particles;
+	if (options->file == nullptr) {
+		particle_count = options->particles;
+		particles = mmap_memory(particle_count, sizeof(struct particle),
+			&error);
+		if (particles == nullptr)
+			return error;
+	} else {
+		particles = mmap_particle_file(options->file, &error);
+		if (error)
+			return print_error("Could not open input file", error);
+	}
 
 	/* The particle array is predominantely accessed as a sequential stream. */
 	error = madvise((void *)particles, particle_count * sizeof(struct particle),
@@ -111,6 +124,18 @@ main(int argc, char *argv[static argc])
 
 	/* Randomize all particle coordinates. */
 	thread_pool_randomize(pool, particles, options->radius);
+
+	/*
+	 * If requested, sort the particle array and dump the binary particle array
+	 * to the specified output file or stdout.
+	 */
+	if (options->dump_file != nullptr) {
+		error = dump_particle_file(options->dump_file, particles,
+			options->radius);
+		if (error)
+			return print_error("Could not dump particles", error);
+		return ERROR_EXIT_EARLY;
+	}
 
 	struct context ctx = {
 		.pool = pool,
@@ -169,6 +194,7 @@ run_simulation(void *args)
 
 			long simulate_us;
 			radius = simulate(pool, &simulate_us);
+			print_simulate(simulate_us);
 
 			if (!render_wake(radius))
 				return -1;
@@ -218,7 +244,6 @@ build_tree(struct thread_pool *pool,
 	}
 
 	clock_gettime(CLOCK_MONOTONIC, &end);
-
 	*build_us = tv_us_diff(&start, &end);
 	return 0;
 }
@@ -288,7 +313,17 @@ tv_us_diff(const struct timespec *start, const struct timespec *end)
 {
 	const long delta_sec = (long)(end->tv_sec - start->tv_sec);
 	const long delta_nsec = (long)(end->tv_nsec - start->tv_nsec);
-	return (delta_sec * (long)1e6) + (delta_nsec * (long)1e3);
+	return (delta_sec * (long)1e6) + (delta_nsec / (long)1e3);
+}
+
+static error_t
+print_error(const char reason[], error_t error)
+{
+	if (reason != nullptr)
+		fprintf(stderr, "Error: %s: %s\n", reason, strerror(error));
+	else
+		fprintf(stderr, "Error: %s\n", strerror(error));
+	return (error);
 }
 
 static void
@@ -325,14 +360,15 @@ print_build_options(void)
 
 	static constexpr char fmt[] =
 		"build options\n"
-		"\tdouble_precision: %d\n"
-		"\tlarge_simulation: %d\n"
-		"\tnuma_aware:       %d\n"
-		"\tprint_progress:   %d\n"
-		"\trender:           %d\n\n";
+		"\tdouble_precision: %s\n"
+		"\tlarge_simulation: %s\n"
+		"\tnuma_aware:       %s\n"
+		"\tprint_progress:   %s\n"
+		"\trender:           %s\n\n";
 
-	fprintf(stderr, fmt, double_precision, large_simulation, numa_aware,
-		print_progress, render);
+	fprintf(stderr, "%s\n", build_id);
+	fprintf(stderr, fmt, booleans[double_precision], booleans[large_simulation],
+		booleans[numa_aware], booleans[print_progress], booleans[render]);
 }
 
 static void
@@ -358,11 +394,6 @@ print_options(void)
 		"\tdt:         %.3e\n"
 		"\tfile:       %s\n"
 		"\tdump:       %s\n\n";
-
-	static const char *booleans[] = {
-		[false] = "false",
-		[true] = "true",
-	};
 
 	char *ptr = buf;
 	const char *steps = (options->steps > 0)
@@ -397,9 +428,10 @@ print_sort(long sort_us)
 		return;
 
 	if (sort_us < 0)
-		fprintf(stderr, "\tsort:\t%15s %10s\n", "N/A", "N/A");
+		fprintf(stderr, "\t%-10s %15s %10s\n", "sort:", "N/A", "N/A");
 	else
-		fprintf(stderr, "\tsort:\t%12ld us %8.2f s\n", sort_us, us2s(sort_us));
+		fprintf(stderr, "\t%-10s %12ld us %8.2f s\n", "sort:", sort_us,
+			us2s(sort_us));
 }
 
 static inline void
@@ -408,7 +440,18 @@ print_build(long build_us)
 	if (!options->verbose)
 		return;
 
-	fprintf(stderr, "\tbuild:\t%12ld us %8.2f s\n", build_us, us2s(build_us));
+	fprintf(stderr, "\t%-10s %12ld us %8.2f s\n", "build:", build_us,
+		us2s(build_us));
+}
+
+static inline void
+print_simulate(long simulate_us)
+{
+	if (!options->verbose)
+		return;
+
+	fprintf(stderr, "\t%-10s %12ld us %8.2f s\n", "simulate:", simulate_us,
+		us2s(simulate_us));
 }
 
 static inline void
@@ -419,6 +462,8 @@ print_step(unsigned step, scalar_t radius, long sort_us, long build_us,
 
 	if (!options->verbose)
 		return;
+
+	fprintf(stderr, "(r=%.3e)\n", radius);
 	// TODO: print radius, memory, etc
 }
 
@@ -452,7 +497,7 @@ attr_printf_like_n(3, 4) static inline char *bump_printf(char **ptr,
 static inline double
 us2s(long us)
 {
-	return (double)us / 1'000'000;
+	return (double)us / 1e6;
 }
 
 extern attr_noreturn

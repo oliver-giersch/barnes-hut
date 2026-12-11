@@ -9,6 +9,14 @@
 
 #include "barnes-hut/types.h"
 
+#ifndef BUILD_ID
+#define BUILD_ID "unknown"
+#endif /* BUILD_ID */
+
+#define BID (BUILD_ID "\0\0\0\0\0\0\0\0")
+const char build_id[8] = { BID[0], BID[1], BID[2], BID[3], BID[4], BID[5],
+	BID[6], '\0' };
+
 static struct options options_storage = {
 	.steps = 10,
 	.particles = 100'000,
@@ -123,6 +131,9 @@ options_parse(int argc, char *argv[argc])
 		case 'v':
 			options_storage.verbose = true;
 			break;
+		case OPTION_FILE:
+			options_storage.file = optarg;
+			break;
 		case OPTION_DUMP:
 			options_storage.dump_file = optarg;
 			break;
@@ -148,7 +159,7 @@ parse_ull(const char *name, const char *optarg, unsigned long long *ull)
 		return (0);
 
 	error_t error = errno ? errno : EINVAL;
-	fprintf(stderr, "invalid argument '%s': '%s' %s\n", name, optarg,
+	fprintf(stderr, "Invalid argument '%s': '%s' (%s)\n", name, optarg,
 		strerror(error));
 	return error;
 }

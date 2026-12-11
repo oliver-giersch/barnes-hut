@@ -5,6 +5,8 @@
 
 #include "barnes-hut/types.h"
 
+extern const char build_id[8];
+
 enum build_mode {
 	BUILD_MODE_SINGLE_THREADED,
 	BUILD_MODE_MULTI_THREADED,

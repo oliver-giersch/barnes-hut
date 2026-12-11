@@ -8,7 +8,7 @@ CDEFS  := -D_DEFAULT_SOURCE -DBUILD_ID="\"$(BUILD_ID)\""
 
 OPTFLAGS := -O3 -march=native -mtune=native -fno-math-errno -fno-trapping-math
 
-SRC := src/main.c src/options.c src/physics.c src/thread.c
+SRC := src/io.c src/main.c src/options.c src/physics.c src/thread.c
 INC := -I./include
 #-lpthread -lm? (-lhwloc)
 LIB := -lm

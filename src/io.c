@@ -1,3 +1,7 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif /* __linux__ */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -8,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
+#include "barnes-hut/options.h"
 #include "barnes-hut/physics.h"
 #include "barnes-hut/types.h"
 
@@ -19,23 +24,20 @@ struct header {
 	uint64_t particle_count;
 	uint32_t particle_size;
 	float radius;
-	uint32_t zeroed;
 	struct {
 		bool ignore;
-		uint8_t major;
-		uint8_t minor;
-		uint8_t patch;
+		uint8_t build_id[7];
 	} version;
 };
 
 static error_t validate_header(const struct header *header, size_t len);
-static error_t open_dump_file(const char path[]);
+static error_t open_dump_file(const char path[static 1]);
 static error_t dump_particles(int fd, const struct header *header,
 	const struct particle particles[static particle_count]);
 static error_t write_all(int fd, size_t len, const char buf[len]);
 
 extern struct particle *
-mmap_file(const char path[], error_t *error)
+mmap_particle_file(const char path[static 1], error_t *error)
 {
 	const int fd = open(path, O_RDONLY);
 	if (fd == -1)
@@ -46,8 +48,18 @@ mmap_file(const char path[], error_t *error)
 		goto exit;
 
 	const size_t len = (size_t)stat.st_size;
-	void *memory = mmap(nullptr, len, PROT_READ | PROT_WRITE,
-		MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, fd, 0);
+	const int prot = PROT_READ | PROT_WRITE;
+#if defined(__linux__)
+	const int flags = MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE |
+		MAP_POPULATE;
+#elif defined(__FreeBSD__)
+	const int flags = MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED | MAP_EXCLUSIVE |
+		MAP_POPULATE;
+#else
+	const int flags = MAP_ANONYMOUS | MAP_PRIVATE;
+#endif /* __linux__ */
+
+	void *memory = mmap(nullptr, len, prot, flags, fd, 0);
 	if (memory == MAP_FAILED)
 		goto exit;
 
@@ -61,6 +73,7 @@ mmap_file(const char path[], error_t *error)
 	if ((*error = validate_header(&header, len)))
 		goto unmap;
 
+	particle_count = (size_t)header.particle_count;
 	return (struct particle *)((uint8_t *)memory + sizeof(struct header));
 
 unmap:
@@ -73,20 +86,18 @@ exit:
 }
 
 extern error_t
-dump_file(const struct particle particles[static particle_count],
-	scalar_t radius, const char path[])
+dump_particle_file(const char path[static 1],
+	const struct particle particles[static particle_count], scalar_t radius)
 {
-	const struct header header = { .magic = magic_number,
+	struct header header = {
+		.magic = magic_number,
 		.particle_count = particle_count,
 		.particle_size = (uint32_t)sizeof(struct particle),
 		.radius = radius,
-		.zeroed = 0,
-		.version = {
-			.ignore = true,
-			.major = 0,
-			.minor = 0,
-			.patch = 0,
-		} };
+		.version = { .ignore = true },
+	};
+
+	memcpy(&header.version.build_id, build_id, sizeof(build_id) - 1);
 
 	const int fd = open_dump_file(path);
 	if (fd < 0)
@@ -109,16 +120,20 @@ validate_header(const struct header *header, size_t len)
 		return EINVAL;
 	if (!isnormal(header->radius))
 		return EINVAL;
-	if (header->zeroed != 0)
+
+	char buf[8] = { };
+	memcpy(buf, header->version.build_id, sizeof(header->version.build_id));
+	if (header->version.ignore && strcmp(build_id, buf))
 		return EINVAL;
 
 	return 0;
 }
 
 static error_t
-open_dump_file(const char path[])
+open_dump_file(const char path[static 1])
 {
-	if (path != nullptr) {
+	const bool use_stdout = strcmp(path, "-") == 0;
+	if (!use_stdout) {
 		const int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_DIRECT);
 		if (fd == -1)
 			return -errno;

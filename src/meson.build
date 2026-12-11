@@ -1,4 +1,4 @@
-src = ['main.c', 'options.c', 'physics.c', 'thread.c']
+src = ['io.c', 'main.c', 'options.c', 'physics.c', 'thread.c']
 
 hwloc = dependency('hwloc', required: numa_aware)
 if numa_aware.enabled()
