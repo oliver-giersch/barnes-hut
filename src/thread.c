@@ -196,6 +196,12 @@ thread_pool_destroy(struct thread_pool *pool)
 
 // FIXME: need to pin the main thread somewhere ..
 
+extern void
+thread_pool_randomize(struct thread_pool *pool,
+	struct particle particles[static particle_count], scalar_t radius)
+{
+}
+
 extern error_t
 thread_pool_build(struct thread_pool *pool,
 	const struct particle particles[static particle_count], scalar_t radius)

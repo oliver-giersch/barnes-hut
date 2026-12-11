@@ -44,7 +44,7 @@ struct options {
 	/* (-) ... */
 	const char *file;
 	/* (-) ... */
-	bool dump;
+	const char *dump_file;
 	/* ... */
 	bool no_render;
 };

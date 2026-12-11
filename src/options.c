@@ -18,6 +18,8 @@ static struct options options_storage = {
 	.build_mode = BUILD_MODE_MULTI_THREADED,
 	.verbose = false,
 	.flat = false,
+	.file = nullptr,
+	.dump_file = nullptr,
 };
 
 const struct options *options = &options_storage;
@@ -34,8 +36,8 @@ options_parse(int argc, char *argv[argc])
 	enum {
 		OPTION_THETA = 1000,
 		OPTION_DT,
-		OPTION_DUMP,
 		OPTION_FILE,
+		OPTION_DUMP,
 		OPTION_NO_RENDER
 	};
 
@@ -51,6 +53,8 @@ options_parse(int argc, char *argv[argc])
 		['b'] = "build",
 		[OPTION_THETA] = "theta",
 		[OPTION_DT] = "dt",
+		[OPTION_FILE] = "file",
+		[OPTION_DUMP] = "dump",
 		[OPTION_NO_RENDER] = "no-render",
 	};
 
@@ -69,7 +73,7 @@ options_parse(int argc, char *argv[argc])
 		{ "theta", required_argument, nullptr, OPTION_THETA },
 		{ "dt", required_argument, nullptr, OPTION_DT },
 		{ "file", required_argument, nullptr, OPTION_FILE },
-		{ "dump", no_argument, nullptr, OPTION_DUMP },
+		{ "dump", required_argument, nullptr, OPTION_DUMP },
 		{ "no-render", no_argument, nullptr, OPTION_NO_RENDER },
 		{ 0, 0, 0, 0 },
 	};
@@ -118,6 +122,9 @@ options_parse(int argc, char *argv[argc])
 			goto out;
 		case 'v':
 			options_storage.verbose = true;
+			break;
+		case OPTION_DUMP:
+			options_storage.dump_file = optarg;
 			break;
 		}
 	}

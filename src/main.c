@@ -237,12 +237,6 @@ simulate(struct thread_pool *pool, long *simulate_us)
 }
 
 static void *
-mmap_file(const char path[], error_t *error)
-{
-	// header: buildid,radius,particles,particle_size
-}
-
-static void *
 mmap_memory(size_t count, size_t size, error_t *error)
 {
 	static uintptr_t next_addr = vm_range_start;
@@ -353,15 +347,15 @@ print_options(void)
 		"options\n"
 		"\tsteps:      %s\n"
 		"\tparticles:  %zu\n"
-		"\tmass:       %f\n"
-		"\tradius:     %f\n"
+		"\tmass:       %.3e\n"
+		"\tradius:     %.3e\n"
 		"\tthreads:    %s\n"
 		"\tseed:       %d\n"
 		"\tsort_steps: %s\n"
 		"\tflat:       %s\n"
 		"\tverbose:    %s\n"
-		"\ttheta:      %f\n"
-		"\tdt:         %f\n"
+		"\ttheta:      %.3e\n"
+		"\tdt:         %.3e\n"
 		"\tfile:       %s\n"
 		"\tdump:       %s\n\n";
 
@@ -384,13 +378,13 @@ print_options(void)
 	fprintf(stderr, fmt, steps, options->particles, options->mass,
 		options->radius, threads, options->seed, sort_steps,
 		booleans[options->flat], booleans[options->verbose], options->theta,
-		options->dt, options->file, booleans[options->dump]);
+		options->dt, options->file, options->dump_file);
 }
 
 static void
 print_header(unsigned step)
 {
-	if (options->verbose)
+	if (!options->verbose)
 		return;
 
 	fprintf(stderr, "step t = %u\n", step);
@@ -403,7 +397,7 @@ print_sort(long sort_us)
 		return;
 
 	if (sort_us < 0)
-		fprintf(stderr, "\tsort:\t%15s %15s\n", "N/A", "N/A");
+		fprintf(stderr, "\tsort:\t%15s %10s\n", "N/A", "N/A");
 	else
 		fprintf(stderr, "\tsort:\t%12ld us %8.2f s\n", sort_us, us2s(sort_us));
 }
@@ -422,6 +416,10 @@ print_step(unsigned step, scalar_t radius, long sort_us, long build_us,
 	long simulate_us)
 {
 	fprintf(stdout, "%u,%ld,%ld,%ld\n", step, sort_us, build_us, simulate_us);
+
+	if (!options->verbose)
+		return;
+	// TODO: print radius, memory, etc
 }
 
 attr_printf_like_n(3, 4) static inline char *bump_printf(char **ptr,

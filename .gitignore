@@ -1,5 +1,5 @@
 /.build
 /.vscode
 /.zed
+/barnes-hut
 obj/*
-barnes-hut
