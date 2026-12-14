@@ -16,7 +16,6 @@ struct thread_pool_worker {
 		struct thread_pool *pool;
 		thrd_t thread;
 		unsigned idx;
-		bool is_ready;
 	} attr_cache_line_aligned;
 
 	struct {
@@ -73,8 +72,7 @@ extern struct thread_pool *thread_pool_init(
 	struct particle particles[static particle_count], size_t threads,
 	scalar_t radius);
 extern void thread_pool_destroy(struct thread_pool *pool);
-extern void thread_pool_randomize(struct thread_pool *pool,
-	struct particle particles[static particle_count], scalar_t radius);
+extern void thread_pool_randomize(struct thread_pool *pool);
 extern error_t thread_pool_build(struct thread_pool *pool,
 	const struct particle particles[static particle_count], scalar_t radius);
 extern scalar_t thread_pool_simulate(struct thread_pool *pool);

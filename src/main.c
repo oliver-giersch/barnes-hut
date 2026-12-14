@@ -38,6 +38,11 @@ static const char *booleans[] = {
 	[true] = "yes",
 };
 
+static const char *build_modes[] = {
+	[BUILD_MODE_SINGLE_THREADED] = "single-threaded",
+	[BUILD_MODE_MULTI_THREADED] = "multi-threaded",
+};
+
 static error_t run_simulation(void *args);
 static void sort_particles(struct thread_pool *pool,
 	struct particle particles[static particle_count], long *sort_us);
@@ -123,7 +128,8 @@ main(int argc, char *argv[static argc])
 		goto destroy_numa;
 
 	/* Randomize all particle coordinates. */
-	thread_pool_randomize(pool, particles, options->radius);
+	if (options->file == nullptr)
+		thread_pool_randomize(pool);
 
 	/*
 	 * If requested, sort the particle array and dump the binary particle array
@@ -174,33 +180,30 @@ run_simulation(void *args)
 	scalar_t radius = ctx->radius;
 	error_t error;
 
-	unsigned step = 0;
-	while (has_next_step(step)) {
-		for (unsigned step = 0; has_next_step(step); step++) {
-			long sort_us = -1;
+	for (unsigned step = 0; has_next_step(step); step++) {
+		long sort_us = -1;
 
-			print_header(step);
-			if (options->sort_steps != 0 && step % options->sort_steps == 0)
-				sort_particles(pool, particles, &sort_us);
-			print_sort(sort_us);
+		print_header(step);
+		if (options->sort_steps != 0 && step % options->sort_steps == 0)
+			sort_particles(pool, particles, &sort_us);
+		print_sort(sort_us);
 
-			long build_us;
-			if ((error = build_tree(pool, particles, radius, &build_us)))
-				return error;
-			print_build(build_us);
+		long build_us;
+		if ((error = build_tree(pool, particles, radius, &build_us)))
+			return error;
+		print_build(build_us);
 
-			if (!render_wait())
-				return -1;
+		if (!render_wait())
+			return -1;
 
-			long simulate_us;
-			radius = simulate(pool, &simulate_us);
-			print_simulate(simulate_us);
+		long simulate_us;
+		radius = simulate(pool, &simulate_us);
+		print_simulate(simulate_us);
 
-			if (!render_wake(radius))
-				return -1;
+		if (!render_wake(radius))
+			return -1;
 
-			print_step(step, radius, sort_us, build_us, simulate_us);
-		}
+		print_step(step, radius, sort_us, build_us, simulate_us);
 	}
 
 	return (0);
@@ -227,14 +230,14 @@ build_tree(struct thread_pool *pool,
 	clock_gettime(CLOCK_MONOTONIC, &start);
 	switch (options->build_mode) {
 	case BUILD_MODE_SINGLE_THREADED:
-		struct octant *root = octant_tree_init(particles);
-		if (root == nullptr)
+		// FIXME: broken. probably simulate relies on something in MT build
+		if ((pool->root = octant_tree_init(particles)) == nullptr)
 			return ENOMEM;
 
 		const struct vec3 corner = { -radius, -radius, -radius };
 		for (size_t i = 1; i < particle_count; i++)
-			octant_insert(root, &particles[i].pos, &corner, radius);
-		octant_recenter(root);
+			octant_insert(pool->root, &particles[i].pos, &corner, radius);
+		octant_recenter(pool->root);
 		break;
 	case BUILD_MODE_MULTI_THREADED:
 		error_t error;
@@ -388,6 +391,7 @@ print_options(void)
 		"\tthreads:    %s\n"
 		"\tseed:       %d\n"
 		"\tsort_steps: %s\n"
+		"\tbuild:      %s\n"
 		"\tflat:       %s\n"
 		"\tverbose:    %s\n"
 		"\ttheta:      %.3e\n"
@@ -408,8 +412,9 @@ print_options(void)
 
 	fprintf(stderr, fmt, steps, options->particles, options->mass,
 		options->radius, threads, options->seed, sort_steps,
-		booleans[options->flat], booleans[options->verbose], options->theta,
-		options->dt, options->file, options->dump_file);
+		build_modes[options->build_mode], booleans[options->flat],
+		booleans[options->verbose], options->theta, options->dt, options->file,
+		options->dump_file);
 }
 
 static void

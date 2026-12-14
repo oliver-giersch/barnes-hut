@@ -8,6 +8,7 @@
 #include <string.h>
 #include <tgmath.h>
 #include <threads.h>
+#include <unistd.h>
 
 #include "barnes-hut/def.h"
 #include "barnes-hut/futex.h"
@@ -50,6 +51,8 @@ static bool thread_pool_next_subtree(struct thread_pool *pool,
 
 /* Worker thread */
 
+static void thread_pool_worker_init(struct thread_pool_worker *worker,
+	struct thread_pool *pool, unsigned idx);
 static error_t thread_pool_worker_main(void *arg);
 static error_t thread_pool_worker_run(struct thread_pool_worker *worker,
 	enum thread_task task);
@@ -119,10 +122,7 @@ thread_pool_init(struct particle particles[static particle_count],
 	pool->worker_count = threads;
 
 	/* Initialize the main thread worker. */
-	pool->main_worker.pool = pool;
-	pool->main_worker.thread = thrd_current();
-	pool->main_worker.is_ready = false;
-	pool->main_worker.state = THREAD_IDLE;
+	thread_pool_worker_init(&pool->main_worker, pool, 0);
 	pool->running_count = (uint32_t)(threads - 1);
 	pool->radius = radius;
 
@@ -165,9 +165,11 @@ thread_pool_init(struct particle particles[static particle_count],
 
 error_destroy_threads:
 	for (unsigned i = 1; i < error_thread; i++) {
-		while (atomic_load(&pool->workers[i], acquire) == nullptr)
-			cpu_relax(); // FIXME: alternatively, a bounded sleep followed by an
-						 // abort would be OK as well
+		while (atomic_load(&pool->workers[i], acquire) == nullptr) {
+			sleep(1);
+			cpu_relax();
+		}
+
 		thread_pool_worker_exit(pool->workers[i]);
 		thrd_join(pool->workers[i]->thread, &error);
 	}
@@ -197,9 +199,9 @@ thread_pool_destroy(struct thread_pool *pool)
 // FIXME: need to pin the main thread somewhere ..
 
 extern void
-thread_pool_randomize(struct thread_pool *pool,
-	struct particle particles[static particle_count], scalar_t radius)
+thread_pool_randomize(struct thread_pool *pool)
 {
+	thread_pool_run(pool, THREAD_TASK_RANDOMIZE);
 }
 
 extern error_t
@@ -332,6 +334,42 @@ thread_pool_next_subtree(struct thread_pool *pool, uint8_t *sub_tree)
 
 /* Worker thread */
 
+static void
+thread_pool_worker_init(struct thread_pool_worker *worker,
+	struct thread_pool *pool, unsigned idx)
+{
+	const size_t worker_count = pool->worker_count;
+	const size_t particles_per_worker = (particle_count + worker_count - 1) /
+		worker_count;
+	const size_t total_ceil = particles_per_worker * worker_count;
+	const size_t remaining = (total_ceil <= particle_count)
+		? particle_count - total_ceil
+		: 0;
+
+	const size_t worker_idx = (idx != 0)
+		? (idx * particles_per_worker) + remaining
+		: 0;
+
+	size_t len;
+	if (worker_idx == 0)
+		len = particles_per_worker + remaining;
+	else if (worker_idx < particle_count)
+		len = particles_per_worker;
+	else
+		len = 0;
+
+	worker->pool = pool;
+	worker->thread = thrd_current();
+	worker->idx = idx;
+	worker->state = THREAD_IDLE;
+	worker->particles = (worker_idx < particle_count)
+		? pool->particles + worker_idx
+		: pool->particles;
+	worker->particle_count = len;
+	worker->max_dist_sq = 0.0;
+	worker->error = 0;
+}
+
 static error_t
 thread_pool_worker_main(void *arg)
 {
@@ -340,10 +378,7 @@ thread_pool_worker_main(void *arg)
 	unsigned idx = ctx.idx;
 
 	struct thread_pool_worker worker;
-
-	worker.pool = pool;
-	worker.state = THREAD_IDLE;
-	worker.is_ready = false;
+	thread_pool_worker_init(&worker, pool, idx);
 
 	/* Register the initialized worker with the pool. */
 	atomic_store(&pool->workers[idx], &worker, release);
@@ -359,7 +394,6 @@ thread_pool_worker_main(void *arg)
 		} else if (state == THREAD_EXIT)
 			break;
 
-		assert(worker.is_ready, "");
 		const enum thread_task task = (enum thread_task)state;
 		if ((error = thread_pool_worker_run(&worker, task)))
 			break;

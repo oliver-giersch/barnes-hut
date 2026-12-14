@@ -6,7 +6,6 @@
 
 extern struct particle *mmap_particle_file(const char path[static 1],
 	error_t *error);
-
 extern error_t dump_particle_file(const char path[static 1],
 	const struct particle particles[static particle_count], scalar_t radius);
 

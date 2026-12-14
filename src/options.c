@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "barnes-hut/types.h"
 
@@ -23,11 +24,16 @@ static struct options options_storage = {
 	.mass = 1e12,
 	.radius = 1e3,
 	.threads = 1,
+	.seed = 4711,
+	.sort_steps = 0,
 	.build_mode = BUILD_MODE_MULTI_THREADED,
-	.verbose = false,
 	.flat = false,
+	.verbose = false,
+	.theta = 0.3,
+	.dt = 0.01,
 	.file = nullptr,
 	.dump_file = nullptr,
+	.no_render = false,
 };
 
 const struct options *options = &options_storage;
@@ -59,6 +65,8 @@ options_parse(int argc, char *argv[argc])
 		['s'] = "seed",
 		['o'] = "optimize",
 		['b'] = "build",
+		['f'] = "flat",
+		['v'] = "verbose",
 		[OPTION_THETA] = "theta",
 		[OPTION_DT] = "dt",
 		[OPTION_FILE] = "file",
@@ -112,18 +120,40 @@ options_parse(int argc, char *argv[argc])
 			options_storage.steps = (unsigned)arg.ull;
 			break;
 		case 'n':
+			if ((error = parse_ull(arg_strs[opt], optarg, &arg.ull)))
+				goto out;
+
+			options_storage.particles = (size_t)arg.ull;
 			break;
 		case 'm':
 			break;
 		case 'r':
 			break;
 		case 'p':
+			if ((error = parse_ull(arg_strs[opt], optarg, &arg.ull)))
+				goto out;
+
+			if (arg.ull > UINT_MAX) {
+				error = EINVAL;
+				goto out;
+			}
+
+			options_storage.threads = (unsigned)arg.ull;
 			break;
 		case 's':
 			break;
 		case 'o':
 			break;
 		case 'b':
+			if (strcasecmp(optarg, "multi-threaded") == 0)
+				options_storage.build_mode = BUILD_MODE_MULTI_THREADED;
+			else if (strcasecmp(optarg, "single-threaded") == 0)
+				options_storage.build_mode = BUILD_MODE_SINGLE_THREADED;
+			else {
+				error = EINVAL;
+				goto out;
+			}
+
 			break;
 		case 'h':
 			error = ERROR_EXIT_EARLY;
