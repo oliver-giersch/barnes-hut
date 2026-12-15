@@ -119,8 +119,9 @@ particle_randomize(struct particle *particle, scalar_t radius, bool flat,
 	const scalar_t y_max = sqrt(fmax(0.0, r2 - x * x));
 	const scalar_t y = (2.0 * rng_next_scalar(rng) * y_max) - y_max;
 	const scalar_t z_max = sqrt(fmax(0.0, r2 - x * x - y * y));
-	const scalar_t z = (!flat) ? 2.0 * rng_next_scalar(rng) * z_max - z_max
-							   : 0.0;
+	const scalar_t z = (!flat)
+		? 2.0 * rng_next_scalar(rng) * z_max - z_max
+		: 0.0;
 
 	*particle = (struct particle) {
 		.pos = { x, y, z },
@@ -157,11 +158,11 @@ particle_morton_number(const struct particle *particle, scalar_t radius)
 
 extern scalar_t
 particle_update(struct particle *particle, const struct octant *root,
-	scalar_t len, scalar_t theta_threshold)
+	scalar_t radius, scalar_t theta_threshold)
 {
 	struct vec3 accel;
 
-	octant_update_accel(root, &particle->pos, len, theta_threshold, &accel);
+	octant_update_accel(root, &particle->pos, radius, theta_threshold, &accel);
 	vec3_assign_muladd(&particle->v, &accel, options->dt);
 	vec3_assign_muladd(&particle->pos, &particle->v, options->dt);
 
@@ -195,12 +196,7 @@ extern error_t
 octant_insert(struct octant *octant, const struct vec3 *pos,
 	const struct vec3 *corner, scalar_t radius)
 {
-	/*
-	 * Calculate the child index and corner coordinates of the sub-octant into
-	 * which the particle belongs.
-	 */
-	const struct octant_insertion insertion = octant_insertion_prepare(pos,
-		corner, radius);
+	error_t error;
 
 	if (octant_is_leaf(octant)) {
 		if (octant_absorbs(octant, pos, radius)) {
@@ -208,13 +204,21 @@ octant_insert(struct octant *octant, const struct vec3 *pos,
 			return 0;
 		}
 
-		error_t error;
+		/*
+		 * Calculate the child index and corner coordinates of the sub-octant
+		 * into which the octant's own center position belongs.
+		 */
+		const struct octant_insertion insertion = octant_insertion_prepare(
+			&octant->center, corner, radius);
+
 		if ((error = octant_insert_leaf(octant, pos, &insertion)))
 			return error;
 		octant->flags = OCTANT_IS_NODE;
 	}
 
 	/* Recursively insert the particle. */
+	const struct octant_insertion insertion = octant_insertion_prepare(pos,
+		corner, radius);
 	return octant_insert_child(octant, pos, &insertion);
 }
 
@@ -298,8 +302,19 @@ octant_recenter_subtree(struct octant *octant, uint8_t sub_tree)
 }
 
 static void
+octant_init(struct octant *octant, const struct vec3 *center)
+{
+	octant->center = *center;
+	octant->mass = options->mass;
+	octant->flags = OCTANT_IS_LEAF;
+
+	for (unsigned i = 0; i < octant_children; i++)
+		octant->children[i] = octant_invalid_id;
+}
+
+static void
 octant_update_accel(const struct octant *octant, const struct vec3 *pos,
-	scalar_t len, scalar_t theta_threshold, struct vec3 *accel)
+	scalar_t radius, scalar_t theta_threshold, struct vec3 *accel)
 {
 	struct vec3 distance_vec = octant->center;
 	vec3_assign_sub(&distance_vec, pos);
@@ -327,18 +342,9 @@ octant_update_accel(const struct octant *octant, const struct vec3 *pos,
 
 		const octant_id_t id = octant->children[i];
 		const struct octant *child = octant_arena_resolve(&octant_arena, id);
-		octant_update_accel(child, pos, len / 2.0, theta_threshold / 4.0,
+		octant_update_accel(child, pos, radius / 2.0, theta_threshold / 4.0,
 			accel);
 	}
-}
-
-static void
-octant_init(struct octant *octant, const struct vec3 *center)
-{
-	octant->center = *center;
-	octant->mass = options->mass;
-	octant->flags = OCTANT_IS_LEAF;
-	memset(octant->children, 0, sizeof(octant->children));
 }
 
 static inline void
@@ -566,8 +572,11 @@ octant_cache_alloc(struct octant_cache *cache)
 	size_t idx = cache->idx;
 
 	if (unlikely(idx == octant_cache_len)) {
-		octant_arena_alloc_n_threadsafe(&octant_arena, octant_cache_len);
-		idx = 0;
+		const octant_id_t id = octant_arena_alloc_n_threadsafe(&octant_arena,
+			octant_cache_len);
+		for (unsigned i = 0; i < octant_cache_len; i++)
+			cache->array[i] = id + i;
+		idx = cache->idx = 0;
 	}
 
 	cache->idx += 1;

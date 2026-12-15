@@ -362,16 +362,16 @@ print_build_options(void)
 #endif /* OPTION_RENDER */
 
 	static constexpr char fmt[] =
-		"build options\n"
+		"build options (#%s)\n"
 		"\tdouble_precision: %s\n"
 		"\tlarge_simulation: %s\n"
 		"\tnuma_aware:       %s\n"
 		"\tprint_progress:   %s\n"
 		"\trender:           %s\n\n";
 
-	fprintf(stderr, "%s\n", build_id);
-	fprintf(stderr, fmt, booleans[double_precision], booleans[large_simulation],
-		booleans[numa_aware], booleans[print_progress], booleans[render]);
+	fprintf(stderr, fmt, build_id, booleans[double_precision],
+		booleans[large_simulation], booleans[numa_aware],
+		booleans[print_progress], booleans[render]);
 }
 
 static void
@@ -413,8 +413,10 @@ print_options(void)
 	fprintf(stderr, fmt, steps, options->particles, options->mass,
 		options->radius, threads, options->seed, sort_steps,
 		build_modes[options->build_mode], booleans[options->flat],
-		booleans[options->verbose], options->theta, options->dt, options->file,
-		options->dump_file);
+		booleans[options->verbose], options->theta, options->dt,
+		(options->file != nullptr) ? options->file : "none",
+		(options->dump_file != nullptr) ? options->dump_file : "none"
+	);
 }
 
 static void
@@ -463,6 +465,8 @@ static inline void
 print_step(unsigned step, scalar_t radius, long sort_us, long build_us,
 	long simulate_us)
 {
+	if (sort_us < 0)
+		sort_us = 0;
 	fprintf(stdout, "%u,%ld,%ld,%ld\n", step, sort_us, build_us, simulate_us);
 
 	if (!options->verbose)
@@ -511,7 +515,7 @@ __abort_oom(const char *file, const char *function, int line)
 	const unsigned id = numa_node_id;
 	const struct octant_arena_node *node = &octant_arena.nodes[id];
 
-	fprintf(stderr, "%s:%d(%s): allocation failed (NUMA=%u, %zu/%zu)", file,
+	fprintf(stderr, "%s:%d(%s): allocation failed (NUMA=%u, %zu/%zu)\n", file,
 		line, function, id, (size_t)node->idx, (size_t)node->len);
 	abort();
 }
@@ -521,10 +525,10 @@ __panic(const char *file, const char *function, int line, const char *condition,
 	const char *message)
 {
 	if (message != NULL)
-		fprintf(stderr, "%s:%d(%s): assert failed: %s (%s)", function, line,
+		fprintf(stderr, "%s:%d(%s): assert failed: %s (%s)\n", function, line,
 			file, condition, message);
 	else
-		fprintf(stderr, "%s:%d(%s): assert failed: %s", function, line, file,
+		fprintf(stderr, "%s:%d(%s): assert failed: %s\n", function, line, file,
 			condition);
 
 	abort();

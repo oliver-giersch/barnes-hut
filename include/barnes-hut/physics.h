@@ -33,6 +33,6 @@ extern uint64_t particle_morton_number(const struct particle *particle,
  * the gravitational forces of its surrounding universe.
  */
 extern scalar_t particle_update(struct particle *particle,
-	const struct octant *root, scalar_t len, scalar_t theta_threshold);
+	const struct octant *root, scalar_t radius, scalar_t theta_threshold);
 
 #endif /* BARNES_HUT_PHYSICS_H */

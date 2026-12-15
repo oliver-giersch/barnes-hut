@@ -14,7 +14,7 @@ typedef struct octant *octant_id_t;
 typedef ptrdiff_t octant_extent_t;
 
 static constexpr size_t octant_arena_max_size = ~((size_t)0);
-static constexpr octant_id_t invalid_id = nullptr;
+static constexpr octant_id_t octant_invalid_id = nullptr;
 #else
 typedef uint32_t octant_id_t;
 typedef uint32_t octant_extent_t;
@@ -92,4 +92,11 @@ struct octant_cache {
 	size_t idx;
 	octant_id_t array[octant_cache_len];
 };
+
+static inline struct octant_cache
+octant_cache_init(void)
+{
+	return (struct octant_cache){ .idx = octant_cache_len };
+}
+
 #endif /* BARNES_HUT_OCTREE_H */

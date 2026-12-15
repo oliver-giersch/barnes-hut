@@ -59,11 +59,11 @@ static error_t thread_pool_worker_run(struct thread_pool_worker *worker,
 static void thread_pool_worker_randomize(struct thread_pool_worker *worker,
 	size_t len, struct particle particles[static len], scalar_t radius);
 static error_t thread_pool_worker_build(struct thread_pool_worker *worker,
-	struct octant *root, scalar_t len);
+	struct octant *root, scalar_t radius);
 static void thread_pool_worker_recenter(struct thread_pool_worker *worker,
 	struct octant *root);
 static scalar_t thread_pool_worker_simulate(struct thread_pool_worker *worker,
-	struct octant *root, scalar_t len);
+	struct octant *root, scalar_t radius);
 static void thread_pool_worker_exit(struct thread_pool_worker *worker);
 
 /* Utility */
@@ -242,8 +242,8 @@ thread_pool_simulate(struct thread_pool *pool)
 
 	pool->task_nodes[0].work_idx = 0;
 
-	/* Signal each worker to start building. */
-	thread_pool_run(pool, THREAD_TASK_BUILD);
+	/* Signal each worker to start simulation. */
+	thread_pool_run(pool, THREAD_TASK_SIMULATE);
 
 	/* Calculate the new maximum extent of the universe. */
 	scalar_t max_dist_sq = 0.0;
@@ -426,7 +426,7 @@ thread_pool_worker_run(struct thread_pool_worker *worker, enum thread_task task)
 		thread_pool_worker_recenter(worker, pool->root);
 		break;
 	case THREAD_TASK_SIMULATE:
-		thread_pool_worker_simulate(worker, pool->root, 2.0 * pool->radius);
+		thread_pool_worker_simulate(worker, pool->root, pool->radius);
 		break;
 	default:
 		unreachable();
@@ -450,18 +450,17 @@ thread_pool_worker_randomize(struct thread_pool_worker *worker, size_t len,
 
 static error_t
 thread_pool_worker_build(struct thread_pool_worker *worker, struct octant *root,
-	scalar_t len)
+	scalar_t radius)
 {
 	struct progress_bar progress = progress_bar_init();
-	struct octant_cache cache = { };
+	struct octant_cache cache = octant_cache_init();
 	error_t error = 0;
 
 	struct batch batch;
 	while (thread_pool_next_batch(worker->pool, &batch)) {
-		struct particle *particle;
-		for (particle = batch.start; particle < batch.end; particle++) {
-			struct vec3 corner = { -len, -len, -len };
-			error = octant_insert_threadsafe(root, &particle->pos, &corner, len,
+		for (struct particle *p = batch.start; p < batch.end; p++) {
+			const struct vec3 corner = { -radius, -radius, -radius };
+			error = octant_insert_threadsafe(root, &p->pos, &corner, radius,
 				&cache);
 			if (error)
 				goto out;
@@ -485,17 +484,17 @@ thread_pool_worker_recenter(struct thread_pool_worker *worker,
 
 static scalar_t
 thread_pool_worker_simulate(struct thread_pool_worker *worker,
-	struct octant *root, scalar_t len)
+	struct octant *root, scalar_t radius)
 {
-	const scalar_t theta_threshold = (len / options->theta) *
-		(len / options->theta);
+	const scalar_t theta_threshold = (radius / options->theta) *
+		(radius / options->theta);
 	struct progress_bar progress = progress_bar_init();
 	scalar_t max_dist_sq = 0.0;
 
 	struct batch batch;
 	while (thread_pool_next_batch(worker->pool, &batch)) {
 		for (struct particle *p = batch.start; p < batch.end; p++) {
-			const scalar_t dist_sq = particle_update(p, root, len,
+			const scalar_t dist_sq = particle_update(p, root, radius,
 				theta_threshold);
 			if (dist_sq > max_dist_sq)
 				max_dist_sq = dist_sq;
